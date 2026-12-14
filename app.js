@@ -15,12 +15,12 @@ const APP_VERSION = "20261212a";
    projeto > Seus apps > SDK setup and configuration). É gratuito.
    Enquanto não for preenchido, o sistema funciona só localmente (por navegador). */
 const firebaseConfig = {
-  apiKey: "COLOQUE_AQUI",
-  authDomain: "",
-  projectId: "",
-  storageBucket: "",
-  messagingSenderId: "",
-  appId: "",
+  apiKey: "AIzaSyDQu6jDUzAhiJO7_hr7k-lREs1-egvituQ",
+  authDomain: "pms-villaverde.firebaseapp.com",
+  projectId: "pms-villaverde",
+  storageBucket: "pms-villaverde.firebasestorage.app",
+  messagingSenderId: "343852764768",
+  appId: "1:343852764768:web:5344a860329a40b3c1bd05",
 };
 const CLOUD_DOC = { collection: "villaverde", id: "state" };
 
