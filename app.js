@@ -897,7 +897,18 @@ function render() {
 /* ============================================================
    VIEW: MAPA DE QUARTOS
    ============================================================ */
+// O mapa mostra somente dezembro de 2026: a janela de datas fica presa entre estes dois dias.
+const VIEW_MIN = "2026-12-01";
+const VIEW_MAX = "2026-12-31";
+function clampRange() {
+  const r = state.range;
+  r.days = Math.min(r.days, daysBetween(VIEW_MIN, VIEW_MAX) + 1);
+  const lastStart = addDays(VIEW_MAX, -(r.days - 1));
+  if (!r.start || r.start < VIEW_MIN) r.start = VIEW_MIN;
+  if (r.start > lastStart) r.start = lastStart;
+}
 function rangeDatesArray() {
+  clampRange();
   const arr = [];
   for (let i = 0; i < state.range.days; i++) arr.push(addDays(state.range.start, i));
   return arr;
@@ -912,20 +923,20 @@ function renderMapaView() {
   html += `<div class="page-head">
     <div>
       <div class="page-title">Reservas</div>
-      <div class="page-subtitle">Acompanhe a operação da Villa Verde · ${PHASE_LABEL[phaseAt(dates[0])]} (${phaseRangeText(phaseAt(dates[0]))})</div>
+      <div class="page-subtitle">Acompanhe a operação da Villa Verde · Dezembro de 2026</div>
     </div>
     <button class="btn btn-primary" id="btnNovaReserva">${icon("plus", 14)} Nova reserva</button>
   </div>`;
 
   html += `<div class="controls-row">
     <div class="range-nav">
-      <button class="btn btn-icon" id="btnPrevWeek" title="Semana anterior">${icon("chevronLeft")}</button>
+      <button class="btn btn-icon" id="btnPrevWeek" title="Semana anterior" ${state.range.start <= VIEW_MIN ? "disabled" : ""}>${icon("chevronLeft")}</button>
       <div class="range-label">${fmtBRFull(state.range.start)} — ${fmtBRFull(rangeEnd)}</div>
-      <button class="btn btn-icon" id="btnNextWeek" title="Próxima semana">${icon("chevronRight")}</button>
+      <button class="btn btn-icon" id="btnNextWeek" title="Próxima semana" ${rangeEnd >= VIEW_MAX ? "disabled" : ""}>${icon("chevronRight")}</button>
     </div>
     <button class="btn btn-sm" id="btnHoje">Hoje</button>
     <div class="field">
-      <input type="date" id="jumpDate" value="${state.range.start}" />
+      <input type="date" id="jumpDate" value="${state.range.start}" min="${VIEW_MIN}" max="${VIEW_MAX}" />
     </div>
     <div class="field">
       <select id="daysVisible">
