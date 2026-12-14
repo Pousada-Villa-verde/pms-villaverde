@@ -32,7 +32,7 @@ let applyingRemoteUpdate = false;
 /* ---------- Acesso: só entra quem tem o login da equipe ---------- */
 // Login da equipe: obrigatório. O código é público, então os dados dos hóspedes só
 // ficam protegidos com login + regras do Firebase que exigem usuário autenticado (RULES_TEXT).
-const REQUIRE_LOGIN = true;
+const REQUIRE_LOGIN = false;
 let authed = !REQUIRE_LOGIN, authApi = null, cloudStarted = false;
 const LOGIN_EMAIL_KEY = "pms_villaverde_login_email";
 function showLoginGate(msg) {
@@ -400,11 +400,11 @@ const RULES_TEXT = `rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
     match /villaverde/state {
-      allow read, create, update: if request.auth != null;
+      allow read, create, update: if true;
       allow delete: if false;
     }
     match /villaverde_log/{entry} {
-      allow read, create: if request.auth != null;
+      allow read, create: if true;
       allow update, delete: if false;
     }
   }
