@@ -811,13 +811,14 @@ function getRoom(id) { return state.rooms.find(r => r.id === id); }
 function getCategory(id) { return state.categories.find(c => c.id === id); }
 function roomsOfCategory(catId) { return state.rooms.filter(r => r.categoryId === catId || r.categoryIdNovo === catId); }
 /* Tipos de quarto por período: "atual" até a véspera da virada, "novo" a partir dela. */
-const PHASE_LABEL = { atual: "Tipos atuais", novo: "Tipos novos" };
-function phaseAt(date) { return date && date >= state.cutover ? "novo" : "atual"; }
+const PHASE_LABEL = { atual: "Tipos de quarto", novo: "Tipos novos" };
+// Os quartos ficam sempre com os tipos atuais, inclusive em janeiro (a virada de tipos está desligada).
+function phaseAt(date) { return "atual"; }
 function categoriesOfPhase(ph) { return state.categories.filter(c => (c.phase || "atual") === ph); }
 function roomCatId(room, date) { return phaseAt(date) === "novo" ? room.categoryIdNovo : room.categoryId; }
 function roomCategoryAt(room, date) { return room ? getCategory(roomCatId(room, date)) : null; }
 function phaseRangeText(ph) {
-  return ph === "novo" ? `a partir de ${fmtBRFull(state.cutover)}` : `até ${fmtBRFull(addDays(state.cutover, -1))}`;
+  return ph === "novo" ? `a partir de ${fmtBRFull(state.cutover)}` : "em todas as datas";
 }
 
 function reservationStatus(r) {
@@ -897,9 +898,9 @@ function render() {
 /* ============================================================
    VIEW: MAPA DE QUARTOS
    ============================================================ */
-// O mapa mostra somente dezembro de 2026: a janela de datas fica presa entre estes dois dias.
+// O mapa mostra somente dezembro de 2026 e janeiro de 2027: a janela de datas fica presa entre estes dois dias.
 const VIEW_MIN = "2026-12-01";
-const VIEW_MAX = "2026-12-31";
+const VIEW_MAX = "2027-01-31";
 function clampRange() {
   const r = state.range;
   r.days = Math.min(r.days, daysBetween(VIEW_MIN, VIEW_MAX) + 1);
@@ -923,7 +924,7 @@ function renderMapaView() {
   html += `<div class="page-head">
     <div>
       <div class="page-title">Reservas</div>
-      <div class="page-subtitle">Acompanhe a operação da Villa Verde · Dezembro de 2026</div>
+      <div class="page-subtitle">Acompanhe a operação da Villa Verde · Dezembro de 2026 e janeiro de 2027</div>
     </div>
     <button class="btn btn-primary" id="btnNovaReserva">${icon("plus", 14)} Nova reserva</button>
   </div>`;
@@ -1174,14 +1175,7 @@ function renderConfigView() {
 
   html += `<div class="config-grid">`;
 
-  // Virada dos tipos de quarto
-  html += `<div class="section-block">
-    <div class="section-block-title">Virada dos tipos de quarto</div>
-    <div class="section-block-sub">Até a véspera desta data valem os tipos atuais; a partir dela, os tipos novos. Os quartos e as reservas continuam os mesmos.</div>
-    <div class="controls-row" style="border-bottom:none;padding-bottom:0;">
-      <div class="field"><label>Tipos novos a partir de</label><input type="date" id="cfgCutover" value="${state.cutover}"></div>
-    </div>
-  </div>`;
+  // (Virada dos tipos de quarto desligada: os quartos ficam sempre com os tipos atuais.)
 
   // Tipos (categorias) por período
   const catBlock = ph => {
@@ -1196,12 +1190,12 @@ function renderConfigView() {
     h += `</div><form class="inline-form" data-add-cat="${ph}"><input type="text" name="name" placeholder="Novo tipo (ex: Suíte)" required /><button class="btn btn-sm" type="submit">Adicionar</button></form></div>`;
     return h;
   };
-  html += `<div class="config-grid">` + catBlock("atual") + catBlock("novo") + `</div>`;
+  html += `<div class="config-grid">` + catBlock("atual") + `</div>`;
 
   // Quartos — tipo em cada período, preço e taxa de cama extra
   const catOptions = (ph, sel) => (ph === "novo" ? `<option value="">— definir —</option>` : "") +
     categoriesOfPhase(ph).map(c => `<option value="${c.id}" ${c.id === sel ? "selected" : ""}>${esc(c.name)}</option>`).join("");
-  html += `<div class="section-block"><div class="section-block-title">Quartos</div><div class="section-block-sub">Tipo atual, tipo a partir de ${fmtBRFull(state.cutover)}, diária e taxa de cama extra.</div><div class="panel-body cfg-rooms-grid">`;
+  html += `<div class="section-block"><div class="section-block-title">Quartos</div><div class="section-block-sub">Tipo, diária e taxa de cama extra.</div><div class="panel-body cfg-rooms-grid">`;
   state.rooms.forEach(r => {
     html += `<div class="cfg-room-item">
       <div class="cfg-room-head">
@@ -1209,8 +1203,7 @@ function renderConfigView() {
         <button class="btn btn-icon" data-del-room="${r.id}" title="Remover">${icon("trash", 14)}</button>
       </div>
       <div class="cfg-room-prices">
-        <div class="field"><label>Tipo atual</label><select data-room-cat="${r.id}">${catOptions("atual", r.categoryId)}</select></div>
-        <div class="field"><label>Tipo a partir de ${fmtBR(state.cutover)}</label><select data-room-catnovo="${r.id}" class="${r.categoryIdNovo ? "" : "cfg-missing"}">${catOptions("novo", r.categoryIdNovo)}</select></div>
+        <div class="field"><label>Tipo</label><select data-room-cat="${r.id}">${catOptions("atual", r.categoryId)}</select></div>
         <div class="field"><label>Diária (R$)</label><input type="number" min="0" step="0.01" value="${r.basePrice}" data-room-price="${r.id}"></div>
         <div class="field"><label>Cama extra (R$/noite)</label><input type="number" min="0" step="0.01" value="${r.extraBedFee}" data-room-bedfee="${r.id}"></div>
       </div>
@@ -1219,7 +1212,7 @@ function renderConfigView() {
   html += `</div><form class="inline-form" id="formAddRoom">
     <input type="text" name="name" placeholder="Nome do quarto (ex: Quarto 29)" required />
     <select name="categoryId" title="Tipo atual">${catOptions("atual", "")}</select>
-    <select name="categoryIdNovo" title="Tipo a partir de janeiro">${catOptions("novo", "")}</select>
+    <input type="hidden" name="categoryIdNovo" value="">
     <button class="btn btn-sm" type="submit">Adicionar quarto</button>
   </form></div>`;
 
