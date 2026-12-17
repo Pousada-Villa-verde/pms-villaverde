@@ -4,11 +4,11 @@
    Firestore (sincronização em tempo real entre toda a equipe).
    ============================================================ */
 
-import { buildLedger, ledgerTotal, buildMonthly, buildConsumption, fmtDateTimeBR, fmtDateBR, monthOfMs, monthLabel } from "./finance.js?v=20261217c";
-import { diffState, removalsOnly, stableStringify, stripUi, groupOf, GROUP_LABEL, isDanger } from "./audit.js?v=20261217c";
+import { buildLedger, ledgerTotal, buildMonthly, buildConsumption, fmtDateTimeBR, fmtDateBR, monthOfMs, monthLabel } from "./finance.js?v=20261217d";
+import { diffState, removalsOnly, stableStringify, stripUi, groupOf, GROUP_LABEL, isDanger } from "./audit.js?v=20261217d";
 
 const STORAGE_KEY = "pms_villaverde_v1";
-const APP_VERSION = "20261217c";
+const APP_VERSION = "20261217d";
 
 /* ================= Sincronização em nuvem (Firebase Firestore) =================
    Preencha com as credenciais do seu projeto Firebase (Configurações do
@@ -29,124 +29,295 @@ let cloudDocRef = null;
 let cloudEnabled = false;
 let applyingRemoteUpdate = false;
 
-/* ---------- Acesso ---------- */
-// Entrada direta, sem tela de login. Para usar RULES_TEXT, ligue REQUIRE_LOGIN.
-const REQUIRE_LOGIN = false;
-let authed = !REQUIRE_LOGIN, authApi = null, cloudStarted = false;
-const LOGIN_EMAIL_KEY = "pms_villaverde_login_email";
+/* ---------- Acesso: aprovação de aparelho ----------
+   Sem login. Cada aparelho recebe do Firebase uma identidade própria (entrada anônima) e só vê
+   os dados depois que um aparelho já liberado aprova. Quem garante isso são as regras do banco
+   (rulesText), não esta tela. */
+let authed = false, authApi = null, cloudStarted = false, myUid = "";
 // Marca que a cópia deste aparelho já está na nuvem. Sem ela a cópia local nunca é apagada,
-// porque pode conter reservas feitas antes de ligar o Firebase.
+// porque pode conter reservas que ainda não subiram.
 const SYNCED_KEY = "pms_villaverde_na_nuvem";
-let gateMsg = "";
+const LOCKED_KEY = "pms_villaverde_bloqueado";
+const FIRST_KEY = "pms_villaverde_primeiro";
+const lsGet = k => { try { return localStorage.getItem(k) || ""; } catch (e) { return ""; } };
+const lsSet = (k, v) => { try { v ? localStorage.setItem(k, v) : localStorage.removeItem(k); } catch (e) { /* sem armazenamento */ } };
+const isDenied = e => !!e && e.code === "permission-denied";
+
 function clearLocalCopy() {
-  try {
-    if (!localStorage.getItem(SYNCED_KEY) || pushPending || logPending.length) return;
-    localStorage.removeItem(STORAGE_KEY);
-    localStorage.removeItem(SYNCED_KEY);
-  } catch (e) { /* sem armazenamento */ }
+  if (!lsGet(SYNCED_KEY) || pushPending || logPending.length) return;
+  lsSet(STORAGE_KEY, ""); lsSet(SYNCED_KEY, "");
 }
-function lockOut(msg) {
-  gateMsg = msg || ""; authed = false; cloudEnabled = false; cloudStarted = false;
-  hideModal();
+function showGate(title, body) {
   document.body.classList.add("locked");
-  clearLocalCopy();
-  showLoginGate(gateMsg);
-}
-const SEM_ACESSO = "Esta conta não está liberada para a equipe. Fale com o responsável pela pousada.";
-async function denyAccess() {
-  lockOut(SEM_ACESSO);
-  try { await authApi.signOut(authApi.auth); } catch (e) { /* ok */ }
-}
-function showLoginGate(msg) {
   const app = document.getElementById("app");
-  if (!app) return;
-  const saved = (() => { try { return localStorage.getItem(LOGIN_EMAIL_KEY) || ""; } catch (e) { return ""; } })();
   app.innerHTML = `<div class="login-wrap"><div class="login-card">
-    <img src="Logo.png" alt="Villa Verde" class="login-logo">
-    <h2>Acesso da equipe</h2>
-    <p>${msg ? esc(msg) : "Entre com o e-mail e a senha da equipe para ver as reservas."}</p>
-    ${authApi ? `<form id="loginForm">
-      <div class="field"><label>E-mail</label><input type="email" name="email" required autocomplete="username" value="${esc(saved)}"></div>
-      <div class="field"><label>Senha</label><input type="password" name="password" required autocomplete="current-password"></div>
-      <button type="submit" class="btn btn-primary" id="btnLogin">Entrar</button>
-      <div class="login-msg" id="loginMsg"></div>
-    </form>` : ""}
-  </div></div>`;
-  const form = document.getElementById("loginForm");
-  if (!form) return;
-  form.querySelector(saved ? "[name=password]" : "[name=email]").focus();
-  form.onsubmit = async (ev) => {
+    <img src="Logo.png" alt="Villa Verde" class="login-logo"><h2>${title}</h2>${body}</div></div>`;
+}
+let cloudUnsubs = [];
+function dropListeners() {
+  cloudUnsubs.forEach(u => { try { u(); } catch (e) { /* ok */ } });
+  cloudUnsubs = [];
+  stopHistoryListener();
+  histRemote = [];
+}
+/* Tira os dados da tela. A cópia do aparelho só é apagada se já estiver na nuvem. */
+function lockOut() {
+  authed = false; cloudEnabled = false; cloudStarted = false; devicesOn = false;
+  pedidos = []; equipe = [];
+  dropListeners();
+  modalLocked = false; hideModal();
+  document.getElementById("barTooltip").classList.add("hidden");
+  document.getElementById("pedidosBar").innerHTML = "";
+  lsSet(LOCKED_KEY, "1");
+  showGate("Aguarde", "<p>Verificando este aparelho...</p>");
+}
+function openApp() {
+  authed = true;
+  document.body.classList.remove("locked");
+  updateUserChip();
+  render();
+  if (!getUserName()) openNameModal(true);
+}
+function goOffline() {
+  setSyncStatus("offline", "Sem conexão com a nuvem");
+  if (lsGet(LOCKED_KEY)) showGate("Sem conexão", "<p>Verifique a internet e recarregue a página.</p>");
+  else openApp();
+}
+
+/* O número vem da identidade do aparelho, então os dois lados calculam o mesmo e ninguém escolhe o seu. */
+function deviceCode(uid) {
+  let h = 2166136261;
+  for (const c of String(uid)) { h ^= c.charCodeAt(0); h = Math.imul(h, 16777619) >>> 0; }
+  return String(h % 10000).padStart(4, "0");
+}
+function deviceKind() {
+  const u = navigator.userAgent;
+  return /iPhone/.test(u) ? "iPhone" : /iPad/.test(u) ? "iPad" : /Android/.test(u) ? (/Mobile/.test(u) ? "Celular Android" : "Tablet Android")
+    : /Windows/.test(u) ? "Computador Windows" : /Macintosh/.test(u) ? "Computador Mac" : "Outro aparelho";
+}
+const cdoc = (col, id) => cloudFns.doc(cloudDb, col, id);
+
+/* O banco recusou este aparelho: tenta se registrar (se for o primeiro) ou mostra o pedido de liberação. */
+let denying = false;
+async function handleDenied() {
+  if (denying) return;
+  denying = true;
+  const wasFirst = myUid && lsGet(FIRST_KEY) === myUid;
+  lockOut();
+  if (!myUid) {
+    showGate("Aparelho não liberado", "<p>Não foi possível identificar este aparelho. Recarregue a página.</p>");
+    return;
+  }
+  if (wasFirst) {
+    try { await registerFirst(); lsSet(FIRST_KEY, ""); return startCloudSession(); }
+    catch (e) { if (!isDenied(e)) console.error(e); }
+  }
+  clearLocalCopy();
+  watchApproval();
+}
+async function registerFirst() {
+  const b = cloudFns.writeBatch(cloudDb), em = new Date().toISOString();
+  b.set(cdoc("equipe", myUid), { nome: getUserName() || "Responsável", aparelho: deviceKind(), em, por: "primeiro aparelho" });
+  b.set(cdoc("inicio", myUid), { em });
+  await b.commit();
+}
+function watchApproval() {
+  let asked = null, approved = false;
+  const onErr = e => { console.error(e); if (!approved) showGate("Sem conexão", "<p>Verifique a internet e recarregue a página.</p>"); };
+  cloudUnsubs.push(cloudFns.onSnapshot(cdoc("equipe", myUid), snap => {
+    if (!snap.exists() || approved) return;
+    approved = true; dropListeners(); startCloudSession();
+  }, onErr));
+  cloudUnsubs.push(cloudFns.onSnapshot(cdoc("pedidos", myUid), snap => {
+    if (approved) return;
+    const was = asked; asked = snap.exists();
+    if (asked) gateWaiting(); else gateAsk(was === true);
+  }, onErr));
+}
+function gateAsk(refused) {
+  showGate("Liberar este aparelho", `<p>${refused ? "O pedido não foi aceito. Se foi engano, peça de novo." : "Diga quem é você e peça a liberação. É só na primeira vez."}</p>
+    <form id="askForm"><div class="field"><label>Seu nome</label><input type="text" name="nome" required maxlength="40" value="${esc(getUserName())}" placeholder="Ex.: Maria"></div>
+    <button type="submit" class="btn btn-primary">Pedir liberação</button><div class="login-msg" id="askMsg"></div></form>
+    <button type="button" class="link-btn" id="btnRecover">Sou o responsável e nenhum aparelho está liberado</button>`);
+  document.getElementById("btnRecover").onclick = openProtectModal;
+  const f = document.getElementById("askForm");
+  f.onsubmit = async ev => {
     ev.preventDefault();
-    const email = form.email.value.trim(), pass = form.password.value;
-    const btn = document.getElementById("btnLogin"), out = document.getElementById("loginMsg");
-    btn.disabled = true; out.textContent = "";
-    try {
-      await authApi.signIn(authApi.auth, email, pass);
-      try { localStorage.setItem(LOGIN_EMAIL_KEY, email); } catch (e) { /* sem armazenamento */ }
-    } catch (err) {
-      const c = (err && err.code) || "";
-      out.textContent = /invalid-credential|wrong-password|user-not-found|invalid-email/.test(c) ? "E-mail ou senha incorretos."
-        : c === "auth/too-many-requests" ? "Muitas tentativas. Aguarde alguns minutos e tente de novo."
-        : c === "auth/network-request-failed" ? "Sem conexão com a internet."
-        : c === "auth/operation-not-allowed" ? "O login por e-mail e senha ainda não foi ativado no Firebase."
-        : "Não foi possível entrar. Tente de novo.";
-      btn.disabled = false;
-    }
+    const nome = f.nome.value.trim(); if (!nome) return;
+    const btn = f.querySelector("button"); btn.disabled = true;
+    setUserName(nome);
+    try { await cloudFns.setDoc(cdoc("pedidos", myUid), { nome, aparelho: deviceKind(), em: new Date().toISOString() }); }
+    catch (e) { console.error(e); btn.disabled = false; document.getElementById("askMsg").textContent = "Não foi possível enviar o pedido. Tente de novo."; }
   };
 }
-async function signOutNow() {
-  if (authApi) {
-    clearLocalCopy();
-    try { await authApi.signOut(authApi.auth); } catch (e) { /* ok */ }
+function gateWaiting() {
+  showGate("Aguardando liberação", `<p>Peça para alguém da equipe abrir o PMS e tocar em <b>Liberar</b>. O número deve ser este:</p>
+    <div class="device-code">${deviceCode(myUid)}</div><p>Esta tela abre sozinha quando o aparelho for liberado.</p>
+    <button type="button" class="link-btn" id="btnCancelAsk">Cancelar pedido</button>`);
+  document.getElementById("btnCancelAsk").onclick = () => cloudFns.deleteDoc(cdoc("pedidos", myUid)).catch(e => console.error(e));
+}
+
+/* ---------- Aparelhos: pedidos e lista (só em aparelho liberado) ---------- */
+let pedidos = [], equipe = [], devicesOn = false;
+function startDevicesListener() {
+  if (!myUid) return;
+  // se este aparelho for removido, sai na hora
+  cloudUnsubs.push(cloudFns.onSnapshot(cdoc("equipe", myUid), snap => {
+    if (snap.exists()) devicesOn = true;
+    else if (devicesOn) handleDenied();
+  }, () => { /* banco ainda com as regras antigas */ }));
+  const read = snap => snap.docs.map(d => ({ ...d.data(), id: d.id }));
+  cloudUnsubs.push(cloudFns.onSnapshot(cloudFns.query(cloudFns.collection(cloudDb, "pedidos"), cloudFns.limit(20)), snap => { pedidos = read(snap); renderPedidos(); }, () => { }));
+  cloudUnsubs.push(cloudFns.onSnapshot(cloudFns.collection(cloudDb, "equipe"), snap => { equipe = read(snap); renderDevices(); }, () => { }));
+}
+function renderPedidos() {
+  const el = document.getElementById("pedidosBar");
+  if (!authed) { el.innerHTML = ""; return; }
+  el.innerHTML = pedidos.map(p => `<div class="pedido"><div><b>Novo aparelho: ${esc(p.nome)}</b> · ${esc(p.aparelho)} · número <b>${deviceCode(p.id)}</b>
+    <small>Só libere se a pessoa confirmar que este número aparece na tela dela.</small></div>
+    <button class="btn btn-sm" data-recusar="${esc(p.id)}">Recusar</button><button class="btn btn-sm btn-primary" data-liberar="${esc(p.id)}">Liberar</button></div>`).join("");
+  el.querySelectorAll("[data-liberar]").forEach(b => { b.onclick = () => answerPedido(b, b.dataset.liberar, true); });
+  el.querySelectorAll("[data-recusar]").forEach(b => { b.onclick = () => answerPedido(b, b.dataset.recusar, false); });
+}
+async function answerPedido(btn, id, ok) {
+  const p = pedidos.find(x => x.id === id); if (!p) return;
+  btn.disabled = true;
+  try {
+    const b = cloudFns.writeBatch(cloudDb);
+    if (ok) b.set(cdoc("equipe", id), { nome: String(p.nome), aparelho: String(p.aparelho), em: new Date().toISOString(), por: getUserName() || "?" });
+    b.delete(cdoc("pedidos", id));
+    await b.commit();
+    logEvent({ type: ok ? "system.device_add" : "system.device_refuse", summary: `Aparelho ${ok ? "liberado" : "recusado"}: ${p.nome} (${p.aparelho}, número ${deviceCode(id)})` });
+    toast(ok ? `Aparelho de ${p.nome} liberado.` : "Pedido recusado.");
+  } catch (e) { console.error(e); btn.disabled = false; toast("Não foi possível concluir. Tente de novo."); }
+}
+function renderDevices() {
+  const el = document.getElementById("devicesBox");
+  if (!el) return;
+  if (!firebaseOn()) { el.innerHTML = `<p class="dev-note">Os dados estão só neste aparelho.</p>`; return; }
+  if (!devicesOn) {
+    el.innerHTML = `<div class="hist-banner warn"><div><b>Falta fechar o banco de dados.</b> Enquanto isso, quem tiver o endereço do PMS consegue ver os hóspedes.</div><button class="btn btn-sm btn-primary" id="btnProtect">Fechar agora</button></div>`;
+    document.getElementById("btnProtect").onclick = openProtectModal;
+    return;
   }
-  location.reload();
+  el.innerHTML = [...equipe].sort((a, b) => String(a.em).localeCompare(String(b.em))).map(d => `<div class="dev-row"><div><b>${esc(d.nome)}</b> · ${esc(d.aparelho)} · número ${deviceCode(d.id)}</div>
+    ${d.id === myUid ? `<span class="pill pill-green">Este aparelho</span>` : `<button class="btn btn-sm btn-danger" data-del-device="${esc(d.id)}">Remover</button>`}</div>`).join("");
+  el.querySelectorAll("[data-del-device]").forEach(b => {
+    b.onclick = () => {
+      const d = equipe.find(x => x.id === b.dataset.delDevice); if (!d) return;
+      confirmModal({
+        title: "Remover aparelho", message: `O aparelho de <b>${esc(d.nome)}</b> (${esc(d.aparelho)}) não vai mais ver as reservas. Remover?`, confirmText: "Remover", danger: true,
+        onConfirm: async () => {
+          try { await cloudFns.deleteDoc(cdoc("equipe", d.id)); logEvent({ type: "system.device_remove", summary: `Aparelho REMOVIDO: ${d.nome} (${d.aparelho})` }); toast("Aparelho removido."); }
+          catch (e) { console.error(e); toast("Não foi possível remover. Tente de novo."); }
+        },
+      });
+    };
+  });
+}
+
+/* ---------- Passo a passo para fechar o banco ---------- */
+const firebaseOn = () => !!firebaseConfig.apiKey && firebaseConfig.apiKey !== "COLOQUE_AQUI";
+/* Pergunta ao banco, sem nenhuma identificação, se ele entrega os dados. Pede só a data de virada, nada de hóspede. */
+async function bankIsClosed() {
+  const u = `https://firestore.googleapis.com/v1/projects/${firebaseConfig.projectId}/databases/(default)/documents/${CLOUD_DOC.collection}/${CLOUD_DOC.id}?mask.fieldPaths=cutover&key=${firebaseConfig.apiKey}`;
+  const res = await fetch(u, { cache: "no-store", credentials: "omit" });
+  if (res.status === 403 || res.status === 401) return true;
+  if (res.ok || res.status === 404) return false;
+  throw new Error("resposta " + res.status);
+}
+async function ensureIdentity() {
+  if (myUid) return;
+  await authApi.ready;
+  const user = authApi.auth.currentUser || (await authApi.signInAnon(authApi.auth)).user;
+  myUid = user.uid;
+}
+function openProtectModal() {
+  const base = `https://console.firebase.google.com/project/${firebaseConfig.projectId}`;
+  const html = `<div class="modal-head"><div><h3>Fechar o banco de dados</h3><div class="sub">Uma vez só, no site do Firebase. Faça neste aparelho: ele será o primeiro liberado.</div></div>
+    <button class="modal-close" data-close-modal>${icon("x", 14)}</button></div>
+  <div class="modal-body">
+    <div class="section-title">1. Ligar a identificação dos aparelhos</div>
+    <p class="dev-note"><a href="${base}/authentication/providers" target="_blank" rel="noopener noreferrer">Abra esta página do Firebase</a>. Se aparecer <b>Vamos começar</b>, clique. Depois escolha <b>Anônimo</b>, ative e salve.</p>
+    <button class="btn btn-sm btn-primary" id="pStep1">Já ativei</button> <span class="dev-msg" id="pMsg1"></span>
+    <div id="pRest" class="hidden">
+      <div class="section-title">2. Colar as regras</div>
+      <p class="dev-note">Copie as regras, <a href="${base}/firestore/rules" target="_blank" rel="noopener noreferrer">abra esta outra página</a>, apague tudo o que estiver lá, cole e clique em <b>Publicar</b>.</p>
+      <button class="btn btn-sm btn-primary" id="pCopy">Copiar regras</button> <span class="dev-msg" id="pMsg2"></span>
+      <pre class="rules-pre" id="pRules"></pre>
+      <div class="section-title">3. Conferir</div>
+      <button class="btn btn-sm btn-primary" id="pCheck">Já publiquei, conferir</button> <span class="dev-msg" id="pMsg3"></span>
+    </div>
+  </div>
+  <div class="modal-foot"><button class="btn" data-close-modal>Fechar</button></div>`;
+  showModal(html, false);
+  const $ = id => document.getElementById(id), say = (id, t) => { const e = $(id); if (e) e.textContent = t; };
+  const step2 = () => { $("pRest").classList.remove("hidden"); $("pRules").textContent = rulesText(myUid); say("pMsg1", "Ligado."); };
+  if (myUid) step2();
+  $("pStep1").onclick = async () => {
+    say("pMsg1", "Conferindo...");
+    try { await ensureIdentity(); step2(); }
+    catch (e) {
+      console.error(e);
+      say("pMsg1", /operation-not-allowed|admin-restricted|configuration-not-found/.test((e && e.code) || "") ? "Ainda não está ativo. Confira se salvou a opção Anônimo." : "Não consegui conferir. Verifique a internet.");
+    }
+  };
+  $("pCopy").onclick = () => {
+    lsSet(FIRST_KEY, myUid);
+    (navigator.clipboard ? navigator.clipboard.writeText(rulesText(myUid)) : Promise.reject()).then(
+      () => say("pMsg2", "Copiado."), () => say("pMsg2", "Não consegui copiar. Selecione o texto abaixo e copie."));
+  };
+  $("pCheck").onclick = async () => {
+    const btn = $("pCheck"); btn.disabled = true; lsSet(FIRST_KEY, myUid);
+    say("pMsg3", "Conferindo, pode levar até um minuto...");
+    let closed = false;
+    for (let i = 0; i < 12 && !closed && $("pCheck"); i++) {
+      try { closed = await bankIsClosed(); } catch (e) { console.error(e); }
+      if (!closed) await new Promise(ok => setTimeout(ok, 5000));
+    }
+    if (!closed) { if ($("pCheck")) { btn.disabled = false; say("pMsg3", "O banco ainda está aberto. Confira se colou as regras e clicou em Publicar."); } return; }
+    location.reload();
+  };
 }
 
 async function initCloudSync() {
   if (!firebaseConfig.apiKey || firebaseConfig.apiKey === "COLOQUE_AQUI") {
-    authed = true; document.body.classList.remove("locked");
     setSyncStatus("offline", "Dados só neste aparelho");
-    render();
-    if (!getUserName()) openNameModal(true);
+    openApp();
     return;
   }
   try {
     const [{ initializeApp }, fs, au] = await Promise.all([
       import("https://www.gstatic.com/firebasejs/10.13.2/firebase-app.js"),
       import("https://www.gstatic.com/firebasejs/10.13.2/firebase-firestore.js"),
-      REQUIRE_LOGIN ? import("https://www.gstatic.com/firebasejs/10.13.2/firebase-auth.js") : Promise.resolve(null),
+      import("https://www.gstatic.com/firebasejs/10.13.2/firebase-auth.js"),
     ]);
     const fbApp = initializeApp(firebaseConfig);
+    const auth = au.initializeAuth(fbApp, { persistence: [au.indexedDBLocalPersistence, au.browserLocalPersistence] });
+    authApi = { auth, ready: auth.authStateReady(), signInAnon: au.signInAnonymously };
     cloudDb = fs.getFirestore(fbApp);
     cloudDocRef = fs.doc(cloudDb, CLOUD_DOC.collection, CLOUD_DOC.id);
     cloudFns = {
-      doc: fs.doc, onSnapshot: fs.onSnapshot, setDoc: fs.setDoc, getDoc: fs.getDoc,
-      collection: fs.collection, query: fs.query, orderBy: fs.orderBy, limit: fs.limit,
+      doc: fs.doc, onSnapshot: fs.onSnapshot, setDoc: fs.setDoc, getDoc: fs.getDoc, deleteDoc: fs.deleteDoc,
+      writeBatch: fs.writeBatch, collection: fs.collection, query: fs.query, orderBy: fs.orderBy, limit: fs.limit,
       serverTimestamp: fs.serverTimestamp,
     };
-    if (!REQUIRE_LOGIN) { startCloudSession(); return; }
-    const auth = au.getAuth(fbApp);
-    authApi = { auth, signOut: au.signOut, signIn: au.signInWithEmailAndPassword };
-    au.onAuthStateChanged(auth, (user) => {
-      if (user) { gateMsg = ""; startCloudSession(); }
-      else lockOut(gateMsg);
-    });
+    // enquanto a opção Anônimo não for ligada no Firebase, segue sem identidade
+    try { await ensureIdentity(); } catch (e) { console.warn("Aparelho sem identidade:", (e && e.code) || e); }
+    await startCloudSession();
   } catch (e) {
     console.error("Falha ao iniciar:", e);
-    if (REQUIRE_LOGIN) showLoginGate("Não foi possível conectar. Verifique a internet e recarregue a página.");
-    else { setSyncStatus("offline", "Sem conexão com a nuvem"); render(); if (!getUserName()) openNameModal(true); }
+    goOffline();
   }
 }
 
 async function startCloudSession() {
   if (cloudStarted) return;
-  cloudStarted = true;
+  cloudStarted = true; denying = false;
   try {
     setSyncStatus("syncing", "Conectando...");
-    const snap = await cloudFns.getDoc(cloudDocRef); // as regras do banco decidem se a conta é da equipe
-    authed = true;
-    document.body.classList.remove("locked");
-    updateUserChip();
+    const snap = await cloudFns.getDoc(cloudDocRef); // as regras do banco decidem se este aparelho pode ler
+    lsSet(LOCKED_KEY, "");
     if (snap.exists()) {
       const ui = { range: state.range, collapsedCats: state.collapsedCats };
       state = migrateState(snap.data());
@@ -160,12 +331,12 @@ async function startCloudSession() {
     snapshotNow();
     cloudEnabled = true;
     setSyncStatus("online", "Sincronizado com a equipe");
-    render();
-    if (!getUserName()) openNameModal(true);
+    openApp();
+    startDevicesListener();
     scheduleFlush(200);
     if (currentView === "historico") startHistoryListener();
 
-    cloudFns.onSnapshot(cloudDocRef, (snap2) => {
+    cloudUnsubs.push(cloudFns.onSnapshot(cloudDocRef, (snap2) => {
       if (!snap2.exists()) return;
       if (snap2.metadata.hasPendingWrites) return; // eco das nossas próprias gravações
       const next = migrateState(snap2.data());
@@ -184,16 +355,14 @@ async function startCloudSession() {
       applyingRemoteUpdate = false;
       setSyncStatus("online", "Sincronizado com a equipe");
     }, (err) => {
-      if (REQUIRE_LOGIN && err && err.code === "permission-denied") return denyAccess();
+      if (isDenied(err)) return handleDenied();
       setSyncStatus("offline", "Sem conexão com a nuvem");
-    });
+    }));
   } catch (e) {
     console.error("Falha ao iniciar sincronização:", e);
-    if (REQUIRE_LOGIN && e && e.code === "permission-denied") return denyAccess();
-    authed = true; document.body.classList.remove("locked"); updateUserChip();
-    setSyncStatus("offline", "Sem conexão com a nuvem");
-    render();
-    if (!getUserName()) openNameModal(true);
+    cloudStarted = false;
+    if (isDenied(e)) return handleDenied();
+    goOffline();
   }
 }
 let cloudFns = null;
@@ -246,14 +415,12 @@ function openNameModal(locked) {
   </div>
   <form id="nameForm">
     <div class="modal-body"><div class="field"><label>Seu nome</label><input type="text" name="userName" required maxlength="40" value="${esc(getUserName())}" placeholder="Ex.: Maria"></div></div>
-    <div class="modal-foot">${locked || !authApi ? "" : `<button type="button" class="btn" id="btnSignOut" style="margin-right:auto;">Sair da conta</button>`}${locked ? "" : `<button type="button" class="btn" data-close-modal>Cancelar</button>`}<button type="submit" class="btn btn-primary">Salvar</button></div>
+    <div class="modal-foot">${locked ? "" : `<button type="button" class="btn" data-close-modal>Cancelar</button>`}<button type="submit" class="btn btn-primary">Salvar</button></div>
   </form>`;
   showModal(html, "narrow");
   modalLocked = !!locked;
   const f = document.getElementById("nameForm");
   f.querySelector("[name=userName]").focus();
-  const so = document.getElementById("btnSignOut");
-  if (so) so.onclick = signOutNow;
   f.onsubmit = (ev) => {
     ev.preventDefault();
     const v = f.querySelector("[name=userName]").value.trim();
@@ -425,23 +592,46 @@ function exportFinanceiroCsv() {
 /* ================= Histórico de alterações ================= */
 const LOG_COLLECTION = "villaverde_log";
 const PENDING_KEY = "pms_villaverde_log_pending";
-const RULES_TEXT = `rules_version = '2';
+/* Regras do banco. "primeiro" é a identidade do aparelho que fecha o banco: ele pode se registrar uma única vez. */
+const rulesText = primeiro => `rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
-    function daEquipe() {
+    function liberado() {
       return request.auth != null
         && exists(/databases/$(database)/documents/equipe/$(request.auth.uid));
     }
+    function primeiroAparelho() {
+      return request.auth != null
+        && request.auth.uid == "${primeiro}"
+        && !exists(/databases/$(database)/documents/inicio/$(request.auth.uid));
+    }
     match /villaverde/state {
-      allow read, create, update: if daEquipe();
+      allow read, create, update: if liberado();
       allow delete: if false;
     }
     match /villaverde_log/{entry} {
-      allow read, create: if daEquipe();
+      allow read, create: if liberado();
       allow update, delete: if false;
     }
     match /equipe/{uid} {
-      allow read, write: if false;
+      allow get: if liberado() || (request.auth != null && request.auth.uid == uid);
+      allow list, delete: if liberado();
+      allow create: if liberado() || (primeiroAparelho() && request.auth.uid == uid);
+      allow update: if false;
+    }
+    match /inicio/{uid} {
+      allow create: if primeiroAparelho() && request.auth.uid == uid;
+      allow read, update, delete: if false;
+    }
+    match /pedidos/{uid} {
+      allow get, delete: if liberado() || (request.auth != null && request.auth.uid == uid);
+      allow list: if liberado();
+      allow create: if request.auth != null && request.auth.uid == uid
+        && request.resource.data.keys().hasOnly(['nome', 'aparelho', 'em'])
+        && request.resource.data.nome is string && request.resource.data.nome.size() <= 40
+        && request.resource.data.aparelho is string && request.resource.data.aparelho.size() <= 40
+        && request.resource.data.em is string && request.resource.data.em.size() <= 40;
+      allow update: if false;
     }
   }
 }`;
@@ -608,8 +798,8 @@ function updateHistoryBanner() {
   if (!el) return;
   const n = logPending.length;
   if (logRulesOk === false || histError === "permission-denied") {
-    el.innerHTML = `<div class="hist-banner warn"><div><b>O histórico ainda não está liberado no banco de dados.</b> As alterações estão sendo guardadas neste aparelho (${n} aguardando envio) e vão para o banco assim que as regras do Firebase forem atualizadas.</div><button class="btn btn-sm" id="btnShowRules">Ver regras para colar</button></div>`;
-    document.getElementById("btnShowRules").onclick = openRulesModal;
+    el.innerHTML = `<div class="hist-banner warn"><div><b>O histórico ainda não está liberado no banco de dados.</b> As alterações estão sendo guardadas neste aparelho (${n} aguardando envio) e vão para o banco assim que as regras do Firebase forem atualizadas.</div><button class="btn btn-sm" id="btnShowRules">Ver passo a passo</button></div>`;
+    document.getElementById("btnShowRules").onclick = openProtectModal;
   } else if (!cloudEnabled) {
     el.innerHTML = `<div class="hist-banner">Sem conexão com a nuvem — mostrando só os registros deste aparelho (${n}).</div>`;
   } else if (n) {
@@ -618,30 +808,6 @@ function updateHistoryBanner() {
     el.innerHTML = "";
   }
 }
-function openRulesModal() {
-  const html = `<div class="modal-head">
-    <div><h3>Regras de acesso do banco</h3><div class="sub">Só quem estiver na coleção "equipe" consegue ver os hóspedes.</div></div>
-    <button class="modal-close" data-close-modal>${icon("x", 14)}</button></div>
-  <div class="modal-body">
-    <ol style="margin:0 0 14px;padding-left:18px;font-size:12.5px;line-height:1.8;">
-      <li>Abra <b>console.firebase.google.com</b> e entre no projeto do PMS da Villa Verde</li>
-      <li>Vá em <b>Firestore Database → aba Regras</b></li>
-      <li><b>Atenção:</b> estas regras exigem entrada com conta. Só publique depois de ligar a entrada por conta no sistema</li>
-      <li>Apague tudo, cole o texto abaixo e clique em <b>Publicar</b></li>
-      <li>Em <b>Authentication → Usuários</b>, crie o login de cada pessoa da equipe e copie o <b>UID</b></li>
-      <li>Em <b>Firestore → Dados</b>, crie a coleção <b>equipe</b> com um documento por pessoa, usando o UID como <b>ID do documento</b></li>
-      <li>Em <b>Authentication → Configurações → Ações do usuário</b>, desmarque a criação de contas</li>
-    </ol>
-    <pre class="rules-pre">${esc(RULES_TEXT)}</pre>
-  </div>
-  <div class="modal-foot"><button class="btn" data-close-modal>Fechar</button><button class="btn btn-primary" id="btnCopyRules">${icon("fileText", 14)} Copiar regras</button></div>`;
-  showModal(html, false);
-  document.getElementById("btnCopyRules").onclick = () => {
-    (navigator.clipboard ? navigator.clipboard.writeText(RULES_TEXT) : Promise.reject()).then(
-      () => toast("Regras copiadas."), () => toast("Não consegui copiar — selecione o texto e copie manualmente."));
-  };
-}
-
 function bindHistoryEvents() {
   renderHistoryRows();
   updateHistoryBanner();
@@ -958,6 +1124,8 @@ function render() {
   else if (currentView === "financeiro") app.innerHTML = renderFinanceiroView();
   else app.innerHTML = renderConfigView();
   bindViewEvents();
+  renderPedidos();
+  renderDevices();
 }
 
 /* ============================================================
@@ -1237,6 +1405,9 @@ function renderConfigView() {
       <button class="btn btn-primary btn-sm" id="btnSavePropName">Salvar</button>
     </div>
   </div>`;
+
+  html += `<div class="section-block"><div class="section-block-title">Aparelhos liberados</div>
+    <div class="section-block-sub">Só estes aparelhos veem as reservas. Pedidos novos aparecem no topo da tela.</div><div id="devicesBox"></div></div>`;
 
   html += `<div class="config-grid">`;
 
@@ -2455,8 +2626,7 @@ function init() {
   if (chip) chip.addEventListener("click", () => openNameModal(false));
   updateUserChip();
 
-  if (REQUIRE_LOGIN) { document.body.classList.add("locked"); showLoginGate("Verificando acesso..."); }
-  else render();
+  showGate("Villa Verde", "<p>Abrindo as reservas...</p>");
   initCloudSync();
   if (logPending.length) scheduleFlush(2000);
 }
