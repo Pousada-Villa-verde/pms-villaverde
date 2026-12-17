@@ -4,11 +4,11 @@
    Firestore (sincronização em tempo real entre toda a equipe).
    ============================================================ */
 
-import { buildLedger, ledgerTotal, buildMonthly, buildConsumption, fmtDateTimeBR, fmtDateBR, monthOfMs, monthLabel } from "./finance.js?v=20261212a";
-import { diffState, removalsOnly, stableStringify, stripUi, groupOf, GROUP_LABEL, isDanger } from "./audit.js?v=20261212a";
+import { buildLedger, ledgerTotal, buildMonthly, buildConsumption, fmtDateTimeBR, fmtDateBR, monthOfMs, monthLabel } from "./finance.js?v=20261217c";
+import { diffState, removalsOnly, stableStringify, stripUi, groupOf, GROUP_LABEL, isDanger } from "./audit.js?v=20261217c";
 
 const STORAGE_KEY = "pms_villaverde_v1";
-const APP_VERSION = "20261212a";
+const APP_VERSION = "20261217c";
 
 /* ================= Sincronização em nuvem (Firebase Firestore) =================
    Preencha com as credenciais do seu projeto Firebase (Configurações do
@@ -29,12 +29,34 @@ let cloudDocRef = null;
 let cloudEnabled = false;
 let applyingRemoteUpdate = false;
 
-/* ---------- Acesso: só entra quem tem o login da equipe ---------- */
-// Login da equipe: obrigatório. O código é público, então os dados dos hóspedes só
-// ficam protegidos com login + regras do Firebase que exigem usuário autenticado (RULES_TEXT).
+/* ---------- Acesso ---------- */
+// Entrada direta, sem tela de login. Para usar RULES_TEXT, ligue REQUIRE_LOGIN.
 const REQUIRE_LOGIN = false;
 let authed = !REQUIRE_LOGIN, authApi = null, cloudStarted = false;
 const LOGIN_EMAIL_KEY = "pms_villaverde_login_email";
+// Marca que a cópia deste aparelho já está na nuvem. Sem ela a cópia local nunca é apagada,
+// porque pode conter reservas feitas antes de ligar o Firebase.
+const SYNCED_KEY = "pms_villaverde_na_nuvem";
+let gateMsg = "";
+function clearLocalCopy() {
+  try {
+    if (!localStorage.getItem(SYNCED_KEY) || pushPending || logPending.length) return;
+    localStorage.removeItem(STORAGE_KEY);
+    localStorage.removeItem(SYNCED_KEY);
+  } catch (e) { /* sem armazenamento */ }
+}
+function lockOut(msg) {
+  gateMsg = msg || ""; authed = false; cloudEnabled = false; cloudStarted = false;
+  hideModal();
+  document.body.classList.add("locked");
+  clearLocalCopy();
+  showLoginGate(gateMsg);
+}
+const SEM_ACESSO = "Esta conta não está liberada para a equipe. Fale com o responsável pela pousada.";
+async function denyAccess() {
+  lockOut(SEM_ACESSO);
+  try { await authApi.signOut(authApi.auth); } catch (e) { /* ok */ }
+}
 function showLoginGate(msg) {
   const app = document.getElementById("app");
   if (!app) return;
@@ -74,7 +96,7 @@ function showLoginGate(msg) {
 }
 async function signOutNow() {
   if (authApi) {
-    if (!pushPending && !logPending.length) { try { localStorage.removeItem(STORAGE_KEY); } catch (e) { /* ok */ } }
+    clearLocalCopy();
     try { await authApi.signOut(authApi.auth); } catch (e) { /* ok */ }
   }
   location.reload();
@@ -83,7 +105,7 @@ async function signOutNow() {
 async function initCloudSync() {
   if (!firebaseConfig.apiKey || firebaseConfig.apiKey === "COLOQUE_AQUI") {
     authed = true; document.body.classList.remove("locked");
-    setSyncStatus("offline", "Modo local (Firebase não configurado)");
+    setSyncStatus("offline", "Dados só neste aparelho");
     render();
     if (!getUserName()) openNameModal(true);
     return;
@@ -106,8 +128,8 @@ async function initCloudSync() {
     const auth = au.getAuth(fbApp);
     authApi = { auth, signOut: au.signOut, signIn: au.signInWithEmailAndPassword };
     au.onAuthStateChanged(auth, (user) => {
-      if (user) startCloudSession();
-      else { authed = false; document.body.classList.add("locked"); showLoginGate(); }
+      if (user) { gateMsg = ""; startCloudSession(); }
+      else lockOut(gateMsg);
     });
   } catch (e) {
     console.error("Falha ao iniciar:", e);
@@ -118,12 +140,13 @@ async function initCloudSync() {
 
 async function startCloudSession() {
   if (cloudStarted) return;
-  cloudStarted = true; authed = true;
-  document.body.classList.remove("locked");
-  updateUserChip();
+  cloudStarted = true;
   try {
     setSyncStatus("syncing", "Conectando...");
-    const snap = await cloudFns.getDoc(cloudDocRef);
+    const snap = await cloudFns.getDoc(cloudDocRef); // as regras do banco decidem se a conta é da equipe
+    authed = true;
+    document.body.classList.remove("locked");
+    updateUserChip();
     if (snap.exists()) {
       const ui = { range: state.range, collapsedCats: state.collapsedCats };
       state = migrateState(snap.data());
@@ -133,6 +156,7 @@ async function startCloudSession() {
       await cloudFns.setDoc(cloudDocRef, state);
     }
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    try { localStorage.setItem(SYNCED_KEY, "1"); } catch (e) { /* ok */ }
     snapshotNow();
     cloudEnabled = true;
     setSyncStatus("online", "Sincronizado com a equipe");
@@ -159,9 +183,14 @@ async function startCloudSession() {
       render();
       applyingRemoteUpdate = false;
       setSyncStatus("online", "Sincronizado com a equipe");
-    }, () => setSyncStatus("offline", "Sem conexão com a nuvem"));
+    }, (err) => {
+      if (REQUIRE_LOGIN && err && err.code === "permission-denied") return denyAccess();
+      setSyncStatus("offline", "Sem conexão com a nuvem");
+    });
   } catch (e) {
     console.error("Falha ao iniciar sincronização:", e);
+    if (REQUIRE_LOGIN && e && e.code === "permission-denied") return denyAccess();
+    authed = true; document.body.classList.remove("locked"); updateUserChip();
     setSyncStatus("offline", "Sem conexão com a nuvem");
     render();
     if (!getUserName()) openNameModal(true);
@@ -399,13 +428,20 @@ const PENDING_KEY = "pms_villaverde_log_pending";
 const RULES_TEXT = `rules_version = '2';
 service cloud.firestore {
   match /databases/{database}/documents {
+    function daEquipe() {
+      return request.auth != null
+        && exists(/databases/$(database)/documents/equipe/$(request.auth.uid));
+    }
     match /villaverde/state {
-      allow read, create, update: if true;
+      allow read, create, update: if daEquipe();
       allow delete: if false;
     }
     match /villaverde_log/{entry} {
-      allow read, create: if true;
+      allow read, create: if daEquipe();
       allow update, delete: if false;
+    }
+    match /equipe/{uid} {
+      allow read, write: if false;
     }
   }
 }`;
@@ -584,13 +620,17 @@ function updateHistoryBanner() {
 }
 function openRulesModal() {
   const html = `<div class="modal-head">
-    <div><h3>Liberar o histórico no banco</h3><div class="sub">Passo único, leva 1 minuto.</div></div>
+    <div><h3>Regras de acesso do banco</h3><div class="sub">Só quem estiver na coleção "equipe" consegue ver os hóspedes.</div></div>
     <button class="modal-close" data-close-modal>${icon("x", 14)}</button></div>
   <div class="modal-body">
     <ol style="margin:0 0 14px;padding-left:18px;font-size:12.5px;line-height:1.8;">
       <li>Abra <b>console.firebase.google.com</b> e entre no projeto do PMS da Villa Verde</li>
       <li>Vá em <b>Firestore Database → aba Regras</b></li>
+      <li><b>Atenção:</b> estas regras exigem entrada com conta. Só publique depois de ligar a entrada por conta no sistema</li>
       <li>Apague tudo, cole o texto abaixo e clique em <b>Publicar</b></li>
+      <li>Em <b>Authentication → Usuários</b>, crie o login de cada pessoa da equipe e copie o <b>UID</b></li>
+      <li>Em <b>Firestore → Dados</b>, crie a coleção <b>equipe</b> com um documento por pessoa, usando o UID como <b>ID do documento</b></li>
+      <li>Em <b>Authentication → Configurações → Ações do usuário</b>, desmarque a criação de contas</li>
     </ol>
     <pre class="rules-pre">${esc(RULES_TEXT)}</pre>
   </div>
@@ -719,6 +759,36 @@ let state = null;
    - categoryId: tipo atual (vale até 31/12/2026)
    - categoryIdNovo: tipo novo (vale a partir da data de virada, 01/01/2027) */
 const CUTOVER_DEFAULT = "2027-01-01";
+/* Tipos a partir de janeiro, com os quartos de cada um.
+   "antes" é o nome que o sistema usava até 17/12/2026 (só para atualizar quem já tem dados salvos). */
+const TIPOS_JANEIRO = [
+  { id: "catn_eco", name: "Suíte Econômica Dupla", antes: "Econômico", rooms: "01 02 03 04 05 06 07 08 09 10 11" },
+  { id: "catn_std", name: "Suíte Standard Dupla", antes: "Standard", rooms: "28" },
+  { id: "catn_terreo", name: "Suíte Térreo Triplo/Quádruplo", antes: "Térreo triplo e quádruplo", rooms: "17 18 19" },
+  { id: "catn_master", name: "Suíte Master Térrea", antes: "Master térreo", rooms: "20 22 24 26" },
+  { id: "catn_sup", name: "Suíte Master Superior", rooms: "21 23 25 27" },
+  { id: "catn_pres", name: "Suíte Master Presidencial", rooms: "14 15 16" },
+];
+const VERSAO_TIPOS = 2;
+function tipoJaneiro(roomId) {
+  const t = TIPOS_JANEIRO.find(x => x.rooms.split(" ").some(n => "q" + n === roomId));
+  return t ? t.id : "";
+}
+/* Atualiza dados já salvos uma única vez. Só mexe em nomes e quartos que ninguém alterou à mão;
+   reservas e hóspedes não são tocados. */
+function atualizarTiposJaneiro(s) {
+  if ((s.versaoTipos || 1) >= VERSAO_TIPOS || !s.categories || !s.rooms) return;
+  TIPOS_JANEIRO.forEach(t => {
+    const c = s.categories.find(x => x.id === t.id);
+    if (c) { if (c.name === t.antes) c.name = t.name; }
+    else if (!t.antes) s.categories.push({ id: t.id, name: t.name, phase: "novo" });
+  });
+  s.rooms.forEach(r => {
+    const novo = tipoJaneiro(r.id);
+    if (!r.categoryIdNovo && novo && s.categories.some(c => c.id === novo)) r.categoryIdNovo = novo;
+  });
+  s.versaoTipos = VERSAO_TIPOS;
+}
 function seedState() {
   const t = todayISO();
   const A = (id, name) => ({ id, name, phase: "atual" });
@@ -732,28 +802,23 @@ function seedState() {
     A("cat_ter3", "Térreo triplo"),
     A("cat_ter4", "Térreo quádruplo"),
     A("cat_std3", "Standard triplo"),
-    N("catn_std", "Standard"),
-    N("catn_terreo", "Térreo triplo e quádruplo"),
-    N("catn_master", "Master térreo"),
-    N("catn_eco", "Econômico"),
+    ...TIPOS_JANEIRO.map(t => N(t.id, t.name)),
   ];
-  // [número, tipo atual, tipo a partir de janeiro ("" = ainda não definido)]
+  // [número, tipo atual]; o tipo de janeiro vem de TIPOS_JANEIRO
   const list = [
-    ["01", "cat_eco4", "catn_eco"], ["02", "cat_eco4", "catn_eco"], ["03", "cat_eco2", "catn_eco"],
-    ["04", "cat_eco2", "catn_eco"], ["05", "cat_eco2", "catn_eco"], ["06", "cat_eco2", "catn_eco"],
-    ["07", "cat_eco3", "catn_eco"], ["08", "cat_eco4", "catn_eco"], ["09", "cat_eco3", "catn_eco"],
-    ["10", "cat_eco2", "catn_eco"], ["11", "cat_eco2", "catn_eco"],
-    ["14", "cat_mhidro", ""], ["15", "cat_mdup", ""], ["16", "cat_mdup", ""],
-    ["17", "cat_ter4", "catn_terreo"], ["18", "cat_ter4", "catn_terreo"], ["19", "cat_ter3", "catn_terreo"],
-    ["20", "cat_mdup", "catn_master"], ["21", "cat_mdup", ""], ["22", "cat_mdup", "catn_master"],
-    ["23", "cat_mdup", ""], ["24", "cat_mdup", "catn_master"], ["25", "cat_mdup", ""],
-    ["26", "cat_mdup", "catn_master"], ["27", "cat_mdup", ""],
-    ["28", "cat_std3", "catn_std"],
+    ["01", "cat_eco4"], ["02", "cat_eco4"], ["03", "cat_eco2"], ["04", "cat_eco2"], ["05", "cat_eco2"],
+    ["06", "cat_eco2"], ["07", "cat_eco3"], ["08", "cat_eco4"], ["09", "cat_eco3"], ["10", "cat_eco2"],
+    ["11", "cat_eco2"], ["14", "cat_mhidro"], ["15", "cat_mdup"], ["16", "cat_mdup"],
+    ["17", "cat_ter4"], ["18", "cat_ter4"], ["19", "cat_ter3"],
+    ["20", "cat_mdup"], ["21", "cat_mdup"], ["22", "cat_mdup"], ["23", "cat_mdup"],
+    ["24", "cat_mdup"], ["25", "cat_mdup"], ["26", "cat_mdup"], ["27", "cat_mdup"],
+    ["28", "cat_std3"],
   ];
-  const rooms = list.map(([n, cat, catNovo]) => ({ id: "q" + n, name: "Quarto " + n, categoryId: cat, categoryIdNovo: catNovo, basePrice: 0, extraBedFee: 0 }));
+  const rooms = list.map(([n, cat]) => ({ id: "q" + n, name: "Quarto " + n, categoryId: cat, categoryIdNovo: tipoJaneiro("q" + n), basePrice: 0, extraBedFee: 0 }));
   return {
     property: { name: "Villa Verde" },
     cutover: CUTOVER_DEFAULT,
+    versaoTipos: VERSAO_TIPOS,
     categories,
     rooms,
     reservations: [],
@@ -783,6 +848,7 @@ function migrateState(s) {
   if (!s.cutover) s.cutover = CUTOVER_DEFAULT;
   (s.categories || []).forEach(c => { if (!c.phase) c.phase = "atual"; });
   (s.rooms || []).forEach(r => { if (r.categoryIdNovo == null) r.categoryIdNovo = ""; });
+  atualizarTiposJaneiro(s);
   return s;
 }
 
@@ -811,14 +877,13 @@ function getRoom(id) { return state.rooms.find(r => r.id === id); }
 function getCategory(id) { return state.categories.find(c => c.id === id); }
 function roomsOfCategory(catId) { return state.rooms.filter(r => r.categoryId === catId || r.categoryIdNovo === catId); }
 /* Tipos de quarto por período: "atual" até a véspera da virada, "novo" a partir dela. */
-const PHASE_LABEL = { atual: "Tipos de quarto", novo: "Tipos novos" };
-// Os quartos ficam sempre com os tipos atuais, inclusive em janeiro (a virada de tipos está desligada).
-function phaseAt(date) { return "atual"; }
+const PHASE_LABEL = { atual: "Tipos atuais", novo: "Tipos novos" };
+function phaseAt(date) { return date && date >= state.cutover ? "novo" : "atual"; }
 function categoriesOfPhase(ph) { return state.categories.filter(c => (c.phase || "atual") === ph); }
 function roomCatId(room, date) { return phaseAt(date) === "novo" ? room.categoryIdNovo : room.categoryId; }
 function roomCategoryAt(room, date) { return room ? getCategory(roomCatId(room, date)) : null; }
 function phaseRangeText(ph) {
-  return ph === "novo" ? `a partir de ${fmtBRFull(state.cutover)}` : "em todas as datas";
+  return ph === "novo" ? `a partir de ${fmtBRFull(state.cutover)}` : `até ${fmtBRFull(addDays(state.cutover, -1))}`;
 }
 
 function reservationStatus(r) {
@@ -924,7 +989,7 @@ function renderMapaView() {
   html += `<div class="page-head">
     <div>
       <div class="page-title">Reservas</div>
-      <div class="page-subtitle">Acompanhe a operação da Villa Verde · Dezembro de 2026 e janeiro de 2027</div>
+      <div class="page-subtitle">Acompanhe a operação da Villa Verde · ${PHASE_LABEL[phaseAt(dates[0])]} (${phaseRangeText(phaseAt(dates[0]))})</div>
     </div>
     <button class="btn btn-primary" id="btnNovaReserva">${icon("plus", 14)} Nova reserva</button>
   </div>`;
@@ -959,7 +1024,7 @@ function renderMapaView() {
 
   if (pendingSelection) {
     const room = getRoom(pendingSelection.roomId);
-    html += `<div class="selection-banner">Selecionando período em <b>${room ? room.name : ""}</b> a partir de <b>${fmtBRFull(pendingSelection.date)}</b> — clique na data final (ou na mesma data para 1 noite).
+    html += `<div class="selection-banner">Selecionando período em <b>${room ? esc(room.name) : ""}</b> a partir de <b>${fmtBRFull(pendingSelection.date)}</b> — clique na data final (ou na mesma data para 1 noite).
       <button class="btn btn-sm" id="btnCancelSelection">Cancelar</button>
     </div>`;
   }
@@ -990,7 +1055,7 @@ function renderMapaView() {
     const rooms = cat.id.startsWith("__semtipo") ? semTipo : state.rooms.filter(rm => roomCatId(rm, dates[0]) === cat.id);
     const collapsed = !!state.collapsedCats[cat.id];
     html += `<div class="cat-section ${collapsed ? "collapsed" : ""}" data-cat="${cat.id}">`;
-    html += `<div class="cat-header" data-toggle-cat="${cat.id}"><div class="name-col"><span class="caret">${icon("chevronDown", 12)}</span> ${cat.name} <span style="color:var(--text-faint);font-weight:500;text-transform:none;letter-spacing:0;">(${rooms.length})</span></div>`;
+    html += `<div class="cat-header" data-toggle-cat="${cat.id}"><div class="name-col"><span class="caret">${icon("chevronDown", 12)}</span> ${esc(cat.name)} <span style="color:var(--text-faint);font-weight:500;text-transform:none;letter-spacing:0;">(${rooms.length})</span></div>`;
     html += `<div class="day-track" style="grid-template-columns:repeat(${dates.length},1fr)">`;
     dates.forEach(d => {
       const occ = rooms.filter(rm => state.reservations.some(r => r.roomId === rm.id && r.type !== "bloqueio" && overlaps(r.checkIn, r.checkOut, d, addDays(d, 1)))).length;
@@ -1011,7 +1076,7 @@ function renderMapaView() {
 function renderRoomRow(room, dates) {
   const n = dates.length;
   const rangeStart = dates[0], rangeEndExcl = addDays(dates[n - 1], 1);
-  let html = `<div class="room-row"><div class="name-col"><span class="rn">${room.name}</span><span class="rc">${money(room.basePrice)}/noite</span></div><div class="row-track-wrap"><div class="day-track" style="grid-template-columns:repeat(${n},1fr)">`;
+  let html = `<div class="room-row"><div class="name-col"><span class="rn">${esc(room.name)}</span><span class="rc">${money(room.basePrice)}/noite</span></div><div class="row-track-wrap"><div class="day-track" style="grid-template-columns:repeat(${n},1fr)">`;
   dates.forEach(d => {
     const isPendingStart = pendingSelection && pendingSelection.roomId === room.id && pendingSelection.date === d;
     html += `<div class="day-cell ${d === todayISO() ? "today" : ""} ${isPendingStart ? "pending-start" : ""}" data-cell data-room="${room.id}" data-date="${d}"></div>`;
@@ -1035,7 +1100,7 @@ function renderRoomRow(room, dates) {
     const pendClass = (status !== "bloqueio" && status !== "saiu" && reservationBalance(r) > 0) ? "bar-pend" : "";
     let matchClass = "";
     if (searchTerm.trim()) matchClass = reservationMatches(r, searchTerm) ? "hl" : "dim";
-    const label = r.type === "bloqueio" ? (icon("lock", 11) + " Bloqueado") : (r.guestName + " " + r.guestSurname);
+    const label = r.type === "bloqueio" ? (icon("lock", 11) + " Bloqueado") : esc(r.guestName + " " + (r.guestSurname || ""));
     const draggable = status !== "saiu";
     html += `<div class="bar bar-status-${status} ${pendClass} ${matchClass}" style="left:${left}%;width:calc(${width}% - 4px)" data-open-res="${r.id}" data-tooltip-res="${r.id}" ${draggable ? 'draggable="true"' : ''}>${label}</div>`;
   });
@@ -1081,8 +1146,8 @@ function renderEmCasaView() {
     const room = getRoom(r.roomId);
     html += `<div class="guest-item">
       <div class="guest-info">
-        <div class="name">${r.guestName} ${r.guestSurname}</div>
-        <div class="meta">${room ? room.name : "-"} · saída ${fmtBRFull(r.checkOut)}</div>
+        <div class="name">${esc(r.guestName)} ${esc(r.guestSurname)}</div>
+        <div class="meta">${room ? esc(room.name) : "-"} · saída ${fmtBRFull(r.checkOut)}</div>
       </div>
       <div style="display:flex;gap:4px;">
         <button class="btn btn-icon" title="Fazer check-in" data-quick-checkin="${r.id}">${icon("check")}</button>
@@ -1100,8 +1165,8 @@ function renderEmCasaView() {
     const bal = reservationBalance(r);
     html += `<div class="guest-item">
       <div class="guest-info">
-        <div class="name">${r.guestName} ${r.guestSurname}</div>
-        <div class="meta">${room ? room.name : "-"} · até ${fmtBRFull(r.checkOut)}</div>
+        <div class="name">${esc(r.guestName)} ${esc(r.guestSurname)}</div>
+        <div class="meta">${room ? esc(room.name) : "-"} · até ${fmtBRFull(r.checkOut)}</div>
       </div>
       <div style="display:flex;align-items:center;gap:6px;">
         ${bal > 0 ? `<span class="pill pill-amber">${money(bal)}</span>` : ""}
@@ -1119,8 +1184,8 @@ function renderEmCasaView() {
     const bal = reservationBalance(r);
     html += `<div class="guest-item">
       <div class="guest-info">
-        <div class="name">${r.guestName} ${r.guestSurname}</div>
-        <div class="meta">${room ? room.name : "-"} · ${bal > 0 ? "saldo " + money(bal) : "quitado"}</div>
+        <div class="name">${esc(r.guestName)} ${esc(r.guestSurname)}</div>
+        <div class="meta">${room ? esc(room.name) : "-"} · ${bal > 0 ? "saldo " + money(bal) : "quitado"}</div>
       </div>
       <div style="display:flex;gap:4px;">
         <button class="btn btn-icon" title="Conta" data-open-conta="${r.id}">${icon("receipt")}</button>
@@ -1135,8 +1200,8 @@ function renderEmCasaView() {
       const bal = reservationBalance(r);
       html += `<div class="guest-item">
         <div class="guest-info">
-          <div class="name">${r.guestName} ${r.guestSurname}</div>
-          <div class="meta">${room ? room.name : "-"} · saiu ${r.checkoutAt ? fmtBRFull(r.checkoutAt.split("T")[0]) : ""} ${bal > 0 ? "· saldo " + money(bal) : ""}</div>
+          <div class="name">${esc(r.guestName)} ${esc(r.guestSurname)}</div>
+          <div class="meta">${room ? esc(room.name) : "-"} · saiu ${r.checkoutAt ? fmtBRFull(r.checkoutAt.split("T")[0]) : ""} ${bal > 0 ? "· saldo " + money(bal) : ""}</div>
         </div>
         <div style="display:flex;gap:4px;">
           <button class="btn btn-icon" title="Conta" data-open-conta="${r.id}">${icon("receipt")}</button>
@@ -1167,7 +1232,7 @@ function renderConfigView() {
     <div class="controls-row" style="border-bottom:none;padding-bottom:0;">
       <div class="field" style="min-width:280px;">
         <label>Nome</label>
-        <input type="text" id="cfgPropName" value="${state.property.name}" />
+        <input type="text" id="cfgPropName" value="${esc(state.property.name)}" />
       </div>
       <button class="btn btn-primary btn-sm" id="btnSavePropName">Salvar</button>
     </div>
@@ -1175,7 +1240,14 @@ function renderConfigView() {
 
   html += `<div class="config-grid">`;
 
-  // (Virada dos tipos de quarto desligada: os quartos ficam sempre com os tipos atuais.)
+  // Virada dos tipos de quarto
+  html += `<div class="section-block">
+    <div class="section-block-title">Virada dos tipos de quarto</div>
+    <div class="section-block-sub">Até a véspera desta data valem os tipos atuais; a partir dela, os tipos novos. Os quartos e as reservas continuam os mesmos.</div>
+    <div class="controls-row" style="border-bottom:none;padding-bottom:0;">
+      <div class="field"><label>Tipos novos a partir de</label><input type="date" id="cfgCutover" value="${state.cutover}"></div>
+    </div>
+  </div>`;
 
   // Tipos (categorias) por período
   const catBlock = ph => {
@@ -1190,12 +1262,12 @@ function renderConfigView() {
     h += `</div><form class="inline-form" data-add-cat="${ph}"><input type="text" name="name" placeholder="Novo tipo (ex: Suíte)" required /><button class="btn btn-sm" type="submit">Adicionar</button></form></div>`;
     return h;
   };
-  html += `<div class="config-grid">` + catBlock("atual") + `</div>`;
+  html += `<div class="config-grid">` + catBlock("atual") + catBlock("novo") + `</div>`;
 
   // Quartos — tipo em cada período, preço e taxa de cama extra
   const catOptions = (ph, sel) => (ph === "novo" ? `<option value="">— definir —</option>` : "") +
     categoriesOfPhase(ph).map(c => `<option value="${c.id}" ${c.id === sel ? "selected" : ""}>${esc(c.name)}</option>`).join("");
-  html += `<div class="section-block"><div class="section-block-title">Quartos</div><div class="section-block-sub">Tipo, diária e taxa de cama extra.</div><div class="panel-body cfg-rooms-grid">`;
+  html += `<div class="section-block"><div class="section-block-title">Quartos</div><div class="section-block-sub">Tipo atual, tipo a partir de ${fmtBRFull(state.cutover)}, diária e taxa de cama extra.</div><div class="panel-body cfg-rooms-grid">`;
   state.rooms.forEach(r => {
     html += `<div class="cfg-room-item">
       <div class="cfg-room-head">
@@ -1203,7 +1275,8 @@ function renderConfigView() {
         <button class="btn btn-icon" data-del-room="${r.id}" title="Remover">${icon("trash", 14)}</button>
       </div>
       <div class="cfg-room-prices">
-        <div class="field"><label>Tipo</label><select data-room-cat="${r.id}">${catOptions("atual", r.categoryId)}</select></div>
+        <div class="field"><label>Tipo atual</label><select data-room-cat="${r.id}">${catOptions("atual", r.categoryId)}</select></div>
+        <div class="field"><label>Tipo a partir de ${fmtBR(state.cutover)}</label><select data-room-catnovo="${r.id}" class="${r.categoryIdNovo ? "" : "cfg-missing"}">${catOptions("novo", r.categoryIdNovo)}</select></div>
         <div class="field"><label>Diária (R$)</label><input type="number" min="0" step="0.01" value="${r.basePrice}" data-room-price="${r.id}"></div>
         <div class="field"><label>Cama extra (R$/noite)</label><input type="number" min="0" step="0.01" value="${r.extraBedFee}" data-room-bedfee="${r.id}"></div>
       </div>
@@ -1212,7 +1285,7 @@ function renderConfigView() {
   html += `</div><form class="inline-form" id="formAddRoom">
     <input type="text" name="name" placeholder="Nome do quarto (ex: Quarto 29)" required />
     <select name="categoryId" title="Tipo atual">${catOptions("atual", "")}</select>
-    <input type="hidden" name="categoryIdNovo" value="">
+    <select name="categoryIdNovo" title="Tipo a partir de janeiro">${catOptions("novo", "")}</select>
     <button class="btn btn-sm" type="submit">Adicionar quarto</button>
   </form></div>`;
 
@@ -1221,7 +1294,7 @@ function renderConfigView() {
   html += `<div class="section-block"><div class="section-block-title">Estoque</div><div class="section-block-sub">Produtos e serviços disponíveis na Conta do hóspede.</div><div class="panel-body">`;
   state.catalog.forEach(p => {
     html += `<div class="cfg-list-item">
-      <input type="text" value="${p.name}" data-prod-name="${p.id}" style="flex:1;border:1px solid var(--border-strong);border-radius:7px;padding:6px 9px;font-size:12.5px;font-family:var(--font-body);">
+      <input type="text" value="${esc(p.name)}" data-prod-name="${p.id}" style="flex:1;border:1px solid var(--border-strong);border-radius:7px;padding:6px 9px;font-size:12.5px;font-family:var(--font-body);">
       <input type="number" min="0" step="0.01" value="${p.price}" data-prod-price="${p.id}" style="width:100px;border:1px solid var(--border-strong);border-radius:7px;padding:6px 9px;font-size:12.5px;font-family:var(--font-body);">
       <button class="btn btn-icon" data-del-prod="${p.id}" title="Remover">${icon("trash", 14)}</button>
     </div>`;
@@ -1524,8 +1597,8 @@ function showBarTooltip(id, evt) {
   if (!r) return;
   const tip = document.getElementById("barTooltip");
   const isBlock = r.type === "bloqueio";
-  let html = `<div class="tt-title">${isBlock ? "Bloqueio" : "#" + r.code + " — " + r.guestName + " " + r.guestSurname}</div>`;
-  if (r.observations) html += `<div class="tt-obs">"${r.observations}"</div>`;
+  let html = `<div class="tt-title">${isBlock ? "Bloqueio" : esc("#" + r.code + " — " + r.guestName + " " + (r.guestSurname || ""))}</div>`;
+  if (r.observations) html += `<div class="tt-obs">"${esc(r.observations)}"</div>`;
   html += `<div class="tt-row"><span class="tt-k">Período</span><span>${fmtBR(r.checkIn)} — ${fmtBR(r.checkOut)}</span></div>`;
   if (!isBlock) {
     html += `<div class="tt-row"><span class="tt-k">Total</span><span>${money(reservationTotal(r))}</span></div>`;
@@ -1570,10 +1643,10 @@ function handleReallocateDrop(resId, targetRoomId, targetDate) {
   if (targetRoomId === r.roomId && newCheckIn === r.checkIn) return;
   if (!roomIsFree(targetRoomId, newCheckIn, newCheckOut, r.id)) { toast("Não é possível mover: quarto ocupado nesse período."); return; }
   const room = getRoom(targetRoomId);
-  const who = r.type === "bloqueio" ? "o bloqueio" : `a reserva de <b>${r.guestName} ${r.guestSurname}</b>`;
+  const who = r.type === "bloqueio" ? "o bloqueio" : `a reserva de <b>${esc(r.guestName)} ${esc(r.guestSurname)}</b>`;
   confirmModal({
     title: "Confirmar realocação",
-    message: `Mover ${who} para <b>${room.name}</b>, período de <b>${fmtBRFull(newCheckIn)}</b> até <b>${fmtBRFull(newCheckOut)}</b> (${nights} noite(s))?`,
+    message: `Mover ${who} para <b>${esc(room.name)}</b>, período de <b>${fmtBRFull(newCheckIn)}</b> até <b>${fmtBRFull(newCheckOut)}</b> (${nights} noite(s))?`,
     confirmText: "Confirmar realocação",
     onConfirm: () => {
       r.roomId = targetRoomId; r.checkIn = newCheckIn; r.checkOut = newCheckOut;
@@ -1626,7 +1699,7 @@ function openActionChooser(prefill) {
   const room = getRoom(prefill.roomId);
   const nights = daysBetween(prefill.checkIn, prefill.checkOut);
   const html = `<div class="modal-head">
-    <div><h3>O que deseja fazer?</h3><div class="sub">${room ? room.name : ""} · ${fmtBRFull(prefill.checkIn)} — ${fmtBRFull(prefill.checkOut)} (${nights} noite${nights > 1 ? "s" : ""})</div></div>
+    <div><h3>O que deseja fazer?</h3><div class="sub">${room ? esc(room.name) : ""} · ${fmtBRFull(prefill.checkIn)} — ${fmtBRFull(prefill.checkOut)} (${nights} noite${nights > 1 ? "s" : ""})</div></div>
     <button class="modal-close" data-close-modal>${icon("x", 14)}</button>
   </div>
   <div class="modal-body">
@@ -1667,11 +1740,11 @@ function openReservationForm(prefill, isBlock) {
   if (!block) {
     html += `<div class="section-title">Hóspede Responsável</div>
     <div class="form-grid">
-      <div class="field"><label>Nome *</label><input type="text" name="guestName" required value="${data.guestName || ""}"></div>
-      <div class="field"><label>Sobrenome</label><input type="text" name="guestSurname" value="${data.guestSurname || ""}"></div>
-      <div class="field"><label>Telefone / WhatsApp</label><input type="text" name="guestPhone" value="${data.guestPhone || ""}"></div>
-      <div class="field"><label>E-mail</label><input type="email" name="guestEmail" value="${data.guestEmail || ""}"></div>
-      <div class="field"><label>Documento (CPF)</label><input type="text" name="guestDocument" value="${data.guestDocument || ""}"></div>
+      <div class="field"><label>Nome *</label><input type="text" name="guestName" required value="${esc(data.guestName || "")}"></div>
+      <div class="field"><label>Sobrenome</label><input type="text" name="guestSurname" value="${esc(data.guestSurname || "")}"></div>
+      <div class="field"><label>Telefone / WhatsApp</label><input type="text" name="guestPhone" value="${esc(data.guestPhone || "")}"></div>
+      <div class="field"><label>E-mail</label><input type="email" name="guestEmail" value="${esc(data.guestEmail || "")}"></div>
+      <div class="field"><label>Documento (CPF)</label><input type="text" name="guestDocument" value="${esc(data.guestDocument || "")}"></div>
       <div class="field"><label>Origem / Canal</label>
         <select name="channel">
           ${["Reserva Manual", "Telefone", "WhatsApp", "Site", "Booking.com", "Airbnb", "Indicação"].map(o => `<option ${data.channel === o ? "selected" : ""}>${o}</option>`).join("")}
@@ -1680,7 +1753,7 @@ function openReservationForm(prefill, isBlock) {
     </div>`;
   } else {
     html += `<div class="section-title">Motivo do Bloqueio</div>
-    <div class="form-grid"><div class="field span2"><label>Motivo</label><input type="text" name="guestName" value="${data.observations || "Manutenção"}" placeholder="Ex: Manutenção, reforma, uso interno..."></div></div>`;
+    <div class="form-grid"><div class="field span2"><label>Motivo</label><input type="text" name="guestName" value="${esc(data.observations || "Manutenção")}" placeholder="Ex: Manutenção, reforma, uso interno..."></div></div>`;
   }
 
   html += `<div class="section-title">Período e Acomodação</div>
@@ -1722,7 +1795,7 @@ function openReservationForm(prefill, isBlock) {
   }
 
   html += `<div class="section-title">Observações</div>
-  <div class="form-grid"><div class="field span2"><textarea name="observations" rows="3" placeholder="Observações internas sobre a reserva...">${block ? "" : (data.observations || "")}</textarea></div></div>`;
+  <div class="form-grid"><div class="field span2"><textarea name="observations" rows="3" placeholder="Observações internas sobre a reserva...">${block ? "" : esc(data.observations || "")}</textarea></div></div>`;
 
   html += `</div>
   <div class="modal-foot">
@@ -1757,7 +1830,7 @@ function openReservationForm(prefill, isBlock) {
     roomSel.innerHTML = rooms.map(r => {
       const free = roomIsFree(r.id, ci, co, editing ? editing.id : null);
       const selected = r.id === preferredRoom ? "selected" : "";
-      return `<option value="${r.id}" ${selected} ${!free ? "disabled" : ""}>${r.name}${!free ? " — ocupado no período" : ""}</option>`;
+      return `<option value="${r.id}" ${selected} ${!free ? "disabled" : ""}>${esc(r.name)}${!free ? " — ocupado no período" : ""}</option>`;
     }).join("");
     syncRoomDependentFields(autoFillPrice);
   }
@@ -1890,8 +1963,8 @@ function openDetail(id) {
   const extraBedTotal = reservationExtraBedTotal(r);
 
   let html = `<div class="modal-head">
-    <div><h3>${isBlock ? "Bloqueio" : r.guestName + " " + (r.guestSurname || "")}</h3>
-    <div class="sub">${isBlock ? "" : "Reserva #" + r.code + " · "}${room ? room.name : "-"} ${cat ? "· " + cat.name : ""}</div></div>
+    <div><h3>${isBlock ? "Bloqueio" : esc(r.guestName + " " + (r.guestSurname || ""))}</h3>
+    <div class="sub">${isBlock ? "" : "Reserva #" + r.code + " · "}${room ? esc(room.name) : "-"} ${cat ? "· " + esc(cat.name) : ""}</div></div>
     <button class="modal-close" data-close-modal>${icon("x", 14)}</button>
   </div>
   <div class="modal-body">
@@ -1903,18 +1976,18 @@ function openDetail(id) {
       <div class="detail-item"><div class="k">Check-in</div><div class="v">${fmtBRFull(r.checkIn)}${r.checkinAt ? " · feito às " + r.checkinAt.split("T")[1] : ""}</div></div>
       <div class="detail-item"><div class="k">Check-out</div><div class="v">${fmtBRFull(r.checkOut)}${r.checkoutAt ? " · feito às " + r.checkoutAt.split("T")[1] : ""}</div></div>
       <div class="detail-item"><div class="k">Noites</div><div class="v">${reservationNights(r)}</div></div>
-      <div class="detail-item"><div class="k">Acomodação</div><div class="v">${room ? room.name : "-"}</div></div>
+      <div class="detail-item"><div class="k">Acomodação</div><div class="v">${room ? esc(room.name) : "-"}</div></div>
       ${!isBlock ? `
       <div class="detail-item"><div class="k">Hóspedes</div><div class="v">${r.adults} adulto(s), ${r.children} criança(s)${r.extraBeds ? `, ${r.extraBeds} cama(s) extra` : ""}</div></div>
-      <div class="detail-item"><div class="k">Telefone</div><div class="v">${r.guestPhone || "-"}</div></div>
-      <div class="detail-item"><div class="k">E-mail</div><div class="v">${r.guestEmail || "-"}</div></div>
-      <div class="detail-item"><div class="k">Documento</div><div class="v">${r.guestDocument || "-"}</div></div>
-      <div class="detail-item"><div class="k">Canal</div><div class="v">${r.channel || "-"}</div></div>
-      <div class="detail-item"><div class="k">Forma de pagamento</div><div class="v">${r.paymentMethod || "-"}</div></div>
+      <div class="detail-item"><div class="k">Telefone</div><div class="v">${esc(r.guestPhone || "-")}</div></div>
+      <div class="detail-item"><div class="k">E-mail</div><div class="v">${esc(r.guestEmail || "-")}</div></div>
+      <div class="detail-item"><div class="k">Documento</div><div class="v">${esc(r.guestDocument || "-")}</div></div>
+      <div class="detail-item"><div class="k">Canal</div><div class="v">${esc(r.channel || "-")}</div></div>
+      <div class="detail-item"><div class="k">Forma de pagamento</div><div class="v">${esc(r.paymentMethod || "-")}</div></div>
       ` : ""}
     </div>
 
-    ${r.observations ? `<div class="section-title">Observações</div><p style="margin:0;color:var(--text);">${r.observations}</p>` : ""}
+    ${r.observations ? `<div class="section-title">Observações</div><p style="margin:0;color:var(--text);">${esc(r.observations)}</p>` : ""}
 
     ${!isBlock ? `<div class="summary-box">
       <div><div class="k">Diárias</div><div class="v">${money(reservationRoomTotal(r))}</div></div>
@@ -1977,7 +2050,7 @@ function doRevertCheckin(id) {
   if (!r) return;
   confirmModal({
     title: "Reverter check-in",
-    message: `Desfazer o check-in de <b>${r.guestName} ${r.guestSurname}</b>? O status voltará para "Reservado".`,
+    message: `Desfazer o check-in de <b>${esc(r.guestName)} ${esc(r.guestSurname)}</b>? O status voltará para "Reservado".`,
     confirmText: "Reverter check-in",
     onConfirm: () => {
       r.checkinAt = null;
@@ -1990,7 +2063,7 @@ function doRevertCheckout(id) {
   if (!r) return;
   confirmModal({
     title: "Reverter check-out",
-    message: `Reabrir a estadia de <b>${r.guestName} ${r.guestSurname}</b>? O status voltará para "Em Casa".`,
+    message: `Reabrir a estadia de <b>${esc(r.guestName)} ${esc(r.guestSurname)}</b>? O status voltará para "Em Casa".`,
     confirmText: "Reverter check-out",
     onConfirm: () => {
       r.checkoutAt = null;
@@ -2121,17 +2194,17 @@ function openVoucher(id) {
   const cat = roomCategoryAt(room, r.checkIn);
 
   const html = `<div class="modal-head">
-    <div><h3>Voucher de Reserva</h3><div class="sub">${state.property.name} · Reserva #${r.code}</div></div>
+    <div><h3>Voucher de Reserva</h3><div class="sub">${esc(state.property.name)} · Reserva #${r.code}</div></div>
     <button class="modal-close" data-close-modal>${icon("x", 14)}</button>
   </div>
   <div class="modal-body">
     <div class="voucher-doc">
       <img src="Logo.png" alt="Villa Verde" class="voucher-logo">
-      <p style="margin-top:0;">Prezado(a) <b>${r.guestName} ${r.guestSurname || ""}</b>,</p>
+      <p style="margin-top:0;">Prezado(a) <b>${esc(r.guestName)} ${esc(r.guestSurname || "")}</b>,</p>
 
       <div class="detail-grid" style="margin:14px 0 18px;">
         <div class="detail-item"><div class="k">Reserva</div><div class="v">#${r.code}</div></div>
-        <div class="detail-item"><div class="k">Acomodação</div><div class="v">${room ? room.name : "-"} ${cat ? "· " + cat.name : ""}</div></div>
+        <div class="detail-item"><div class="k">Acomodação</div><div class="v">${room ? esc(room.name) : "-"} ${cat ? "· " + esc(cat.name) : ""}</div></div>
         <div class="detail-item"><div class="k">Check-in</div><div class="v">${fmtBRFull(r.checkIn)} · a partir das 14:00</div></div>
         <div class="detail-item"><div class="k">Check-out</div><div class="v">${fmtBRFull(r.checkOut)} · até as 12:00</div></div>
         <div class="detail-item"><div class="k">Hóspedes</div><div class="v">${r.adults} adulto(s), ${r.children} criança(s)</div></div>
@@ -2199,14 +2272,14 @@ function openConta(id) {
     const total = reservationTotal(r), paid = reservationPaid(r), bal = reservationBalance(r);
     const extraBedTotal = reservationExtraBedTotal(r);
     let h = `<div class="modal-head">
-      <div><h3>Conta — ${r.guestName} ${r.guestSurname || ""}</h3><div class="sub">${room ? room.name : "-"} · Reserva #${r.code} ${status === "saiu" ? "· já com check-out feito" : ""}</div></div>
+      <div><h3>Conta — ${esc(r.guestName)} ${esc(r.guestSurname || "")}</h3><div class="sub">${room ? esc(room.name) : "-"} · Reserva #${r.code} ${status === "saiu" ? "· já com check-out feito" : ""}</div></div>
       <button class="modal-close" data-close-modal>${icon("x", 14)}</button>
     </div>
     <div class="modal-body">
       ${status === "saiu" ? `<div class="pill pill-gray" style="margin-bottom:14px;">Hóspede já fez check-out — você ainda pode lançar consumo e registrar pagamentos.</div>` : ""}
       <div class="section-title">Adicionar item rápido</div>
       <div class="catalog">
-        ${state.catalog.map(c => `<div class="catalog-item" data-add-catalog="${c.id}"><div class="nm">${c.name}</div><div class="pr">${money(c.price)}</div></div>`).join("")}
+        ${state.catalog.map(c => `<div class="catalog-item" data-add-catalog="${c.id}"><div class="nm">${esc(c.name)}</div><div class="pr">${money(c.price)}</div></div>`).join("")}
       </div>
 
       <form id="formCustomCharge" style="display:flex;gap:8px;align-items:flex-end;margin-bottom:16px;">
@@ -2224,7 +2297,7 @@ function openConta(id) {
           ${extraBedTotal ? `<tr><td>Cama extra (${r.extraBeds} × ${reservationNights(r)} noite(s))</td><td>-</td><td>-</td><td>${money(extraBedTotal)}</td><td></td></tr>` : ""}
           ${r.manualAdjustment ? `<tr><td>Ajuste manual</td><td>-</td><td>-</td><td>${money(r.manualAdjustment)}</td><td></td></tr>` : ""}
           ${(r.charges || []).map(c => `<tr>
-            <td>${c.name}</td>
+            <td>${esc(c.name)}</td>
             <td><div class="qty-ctrl"><button type="button" data-dec="${c.id}">−</button>${c.qty}<button type="button" data-inc="${c.id}">+</button></div></td>
             <td>${money(c.price)}</td><td>${money(c.qty * c.price)}</td>
             <td><button type="button" class="btn btn-icon" data-del-charge="${c.id}">${icon("x", 12)}</button></td>
@@ -2245,7 +2318,7 @@ function openConta(id) {
         <tbody>
           ${[...r.payments].reverse().map(p => `<tr style="${p.estornado ? "opacity:.55;" : ""}">
             <td>${fmtBRFull(p.date)}</td>
-            <td>${p.method}</td>
+            <td>${esc(p.method)}</td>
             <td style="${p.estornado ? "text-decoration:line-through;" : ""}">${money(p.amount)}</td>
             <td>${p.estornado ? `<span class="pill pill-gray">Estornado</span>` : `<span class="pill pill-green">Válido</span>`}</td>
             <td>${!p.estornado ? `<button type="button" class="btn btn-sm" data-estornar-pay="${p.id}">${icon("undo", 12)} Estornar</button>` : ""}</td>
@@ -2324,7 +2397,7 @@ function openConta(id) {
         if (!pay) return;
         confirmModal({
           title: "Estornar pagamento",
-          message: `Estornar o pagamento de <b>${money(pay.amount)}</b> (${pay.method}, ${fmtBRFull(pay.date)})? Ele fica registrado como estornado no histórico, mas deixa de contar no total pago.`,
+          message: `Estornar o pagamento de <b>${money(pay.amount)}</b> (${esc(pay.method)}, ${fmtBRFull(pay.date)})? Ele fica registrado como estornado no histórico, mas deixa de contar no total pago.`,
           confirmText: "Estornar pagamento",
           danger: true,
           onConfirm: () => {
@@ -2357,7 +2430,7 @@ function openConta(id) {
     if (btnRevertHere) btnRevertHere.onclick = () => {
       confirmModal({
         title: "Reverter check-out",
-        message: `Reabrir a estadia de <b>${r.guestName} ${r.guestSurname}</b>?`,
+        message: `Reabrir a estadia de <b>${esc(r.guestName)} ${esc(r.guestSurname)}</b>?`,
         confirmText: "Reverter check-out",
         onConfirm: () => { r.checkoutAt = null; saveState(); mount(); toast("Check-out revertido."); }
       });
