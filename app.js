@@ -4,11 +4,11 @@
    Firestore (sincronização em tempo real entre toda a equipe).
    ============================================================ */
 
-import { buildLedger, ledgerTotal, buildMonthly, buildConsumption, fmtDateTimeBR, fmtDateBR, monthOfMs, monthLabel } from "./finance.js?v=20261217d";
-import { diffState, removalsOnly, stableStringify, stripUi, groupOf, GROUP_LABEL, isDanger } from "./audit.js?v=20261217d";
+import { buildLedger, ledgerTotal, buildMonthly, buildConsumption, fmtDateTimeBR, fmtDateBR, monthOfMs, monthLabel } from "./finance.js?v=20261217e";
+import { diffState, removalsOnly, stableStringify, stripUi, groupOf, GROUP_LABEL, isDanger } from "./audit.js?v=20261217e";
 
 const STORAGE_KEY = "pms_villaverde_v1";
-const APP_VERSION = "20261217d";
+const APP_VERSION = "20261217e";
 
 /* ================= Sincronização em nuvem (Firebase Firestore) =================
    Preencha com as credenciais do seu projeto Firebase (Configurações do
@@ -935,52 +935,62 @@ const TIPOS_JANEIRO = [
   { id: "catn_sup", name: "Suíte Master Superior", rooms: "21 23 25 27" },
   { id: "catn_pres", name: "Suíte Master Presidencial", rooms: "14 15 16" },
 ];
-const VERSAO_TIPOS = 2;
-function tipoJaneiro(roomId) {
-  const t = TIPOS_JANEIRO.find(x => x.rooms.split(" ").some(n => "q" + n === roomId));
+/* Tipos em uso, com os nomes atuais da pousada. Os de janeiro só valem se TROCA_DE_TIPOS for ligada. */
+const TIPOS_DEZEMBRO = [
+  { id: "cata_cvv", name: "Chalé Villa Verde Standard", rooms: "01 02 03 04 05 06 07 08 09 10 11" },
+  { id: "cata_std1", name: "Suíte Standard 1", rooms: "28" },
+  { id: "cata_std3", name: "Suíte Standard 3", rooms: "17 18 19" },
+  { id: "cata_master", name: "Suíte Master 1 e 2", rooms: "14 15 16" },
+  { id: "cata_prata", name: "Chalé Imperial Prata", rooms: "20 22 24 26" },
+  { id: "cata_ouro", name: "Chalé Imperial Ouro", rooms: "21 23 25 27" },
+];
+/* Nomes que o sistema usava em dezembro até 17/12/2026 (só para atualizar dados já salvos). */
+const TIPOS_ANTIGOS = {
+  cat_eco2: "Econômico duplo", cat_eco3: "Econômico triplo", cat_eco4: "Econômico quádruplo", cat_mhidro: "Master com hidro",
+  cat_mdup: "Master duplo", cat_ter3: "Térreo triplo", cat_ter4: "Térreo quádruplo", cat_std3: "Standard triplo",
+};
+const VERSAO_TIPOS = 3;
+function tipoDoQuarto(tipos, roomId) {
+  const t = tipos.find(x => x.rooms.split(" ").some(n => "q" + n === roomId));
   return t ? t.id : "";
 }
 /* Atualiza dados já salvos uma única vez. Só mexe em nomes e quartos que ninguém alterou à mão;
    reservas e hóspedes não são tocados. */
+function atualizarTipos(s) {
+  if (!s.categories || !s.rooms) return;
+  if ((s.versaoTipos || 1) < 2) atualizarTiposJaneiro(s);
+  if ((s.versaoTipos || 1) < 3) atualizarTiposDezembro(s);
+  s.versaoTipos = Math.max(s.versaoTipos || 1, VERSAO_TIPOS);
+}
+function atualizarTiposDezembro(s) {
+  const intacto = id => s.categories.some(c => c.id === id && c.name === TIPOS_ANTIGOS[id]);
+  const trocar = s.rooms.filter(r => intacto(r.categoryId) && tipoDoQuarto(TIPOS_DEZEMBRO, r.id));
+  TIPOS_DEZEMBRO.forEach(t => {
+    if (!s.categories.some(c => c.id === t.id)) s.categories.push({ id: t.id, name: t.name, phase: "atual" });
+  });
+  trocar.forEach(r => { r.categoryId = tipoDoQuarto(TIPOS_DEZEMBRO, r.id); });
+  // tira os tipos antigos que ficaram sem nenhum quarto
+  s.categories = s.categories.filter(c => !(c.id in TIPOS_ANTIGOS && c.name === TIPOS_ANTIGOS[c.id]) || s.rooms.some(r => r.categoryId === c.id));
+}
 function atualizarTiposJaneiro(s) {
-  if ((s.versaoTipos || 1) >= VERSAO_TIPOS || !s.categories || !s.rooms) return;
   TIPOS_JANEIRO.forEach(t => {
     const c = s.categories.find(x => x.id === t.id);
     if (c) { if (c.name === t.antes) c.name = t.name; }
     else if (!t.antes) s.categories.push({ id: t.id, name: t.name, phase: "novo" });
   });
   s.rooms.forEach(r => {
-    const novo = tipoJaneiro(r.id);
+    const novo = tipoDoQuarto(TIPOS_JANEIRO, r.id);
     if (!r.categoryIdNovo && novo && s.categories.some(c => c.id === novo)) r.categoryIdNovo = novo;
   });
-  s.versaoTipos = VERSAO_TIPOS;
 }
 function seedState() {
   const t = todayISO();
-  const A = (id, name) => ({ id, name, phase: "atual" });
-  const N = (id, name) => ({ id, name, phase: "novo" });
   const categories = [
-    A("cat_eco2", "Econômico duplo"),
-    A("cat_eco3", "Econômico triplo"),
-    A("cat_eco4", "Econômico quádruplo"),
-    A("cat_mhidro", "Master com hidro"),
-    A("cat_mdup", "Master duplo"),
-    A("cat_ter3", "Térreo triplo"),
-    A("cat_ter4", "Térreo quádruplo"),
-    A("cat_std3", "Standard triplo"),
-    ...TIPOS_JANEIRO.map(t => N(t.id, t.name)),
+    ...TIPOS_DEZEMBRO.map(c => ({ id: c.id, name: c.name, phase: "atual" })),
+    ...TIPOS_JANEIRO.map(c => ({ id: c.id, name: c.name, phase: "novo" })),
   ];
-  // [número, tipo atual]; o tipo de janeiro vem de TIPOS_JANEIRO
-  const list = [
-    ["01", "cat_eco4"], ["02", "cat_eco4"], ["03", "cat_eco2"], ["04", "cat_eco2"], ["05", "cat_eco2"],
-    ["06", "cat_eco2"], ["07", "cat_eco3"], ["08", "cat_eco4"], ["09", "cat_eco3"], ["10", "cat_eco2"],
-    ["11", "cat_eco2"], ["14", "cat_mhidro"], ["15", "cat_mdup"], ["16", "cat_mdup"],
-    ["17", "cat_ter4"], ["18", "cat_ter4"], ["19", "cat_ter3"],
-    ["20", "cat_mdup"], ["21", "cat_mdup"], ["22", "cat_mdup"], ["23", "cat_mdup"],
-    ["24", "cat_mdup"], ["25", "cat_mdup"], ["26", "cat_mdup"], ["27", "cat_mdup"],
-    ["28", "cat_std3"],
-  ];
-  const rooms = list.map(([n, cat]) => ({ id: "q" + n, name: "Quarto " + n, categoryId: cat, categoryIdNovo: tipoJaneiro("q" + n), basePrice: 0, extraBedFee: 0 }));
+  const list = TIPOS_DEZEMBRO.flatMap(c => c.rooms.split(" ")).sort();
+  const rooms = list.map(n => ({ id: "q" + n, name: "Quarto " + n, categoryId: tipoDoQuarto(TIPOS_DEZEMBRO, "q" + n), categoryIdNovo: tipoDoQuarto(TIPOS_JANEIRO, "q" + n), basePrice: 0, extraBedFee: 0 }));
   return {
     property: { name: "Villa Verde" },
     cutover: CUTOVER_DEFAULT,
@@ -1014,7 +1024,7 @@ function migrateState(s) {
   if (!s.cutover) s.cutover = CUTOVER_DEFAULT;
   (s.categories || []).forEach(c => { if (!c.phase) c.phase = "atual"; });
   (s.rooms || []).forEach(r => { if (r.categoryIdNovo == null) r.categoryIdNovo = ""; });
-  atualizarTiposJaneiro(s);
+  atualizarTipos(s);
   return s;
 }
 
@@ -1044,7 +1054,9 @@ function getCategory(id) { return state.categories.find(c => c.id === id); }
 function roomsOfCategory(catId) { return state.rooms.filter(r => r.categoryId === catId || r.categoryIdNovo === catId); }
 /* Tipos de quarto por período: "atual" até a véspera da virada, "novo" a partir dela. */
 const PHASE_LABEL = { atual: "Tipos atuais", novo: "Tipos novos" };
-function phaseAt(date) { return date && date >= state.cutover ? "novo" : "atual"; }
+// false: vale sempre o tipo atual. true: religa a troca para os tipos de janeiro na data de virada.
+const TROCA_DE_TIPOS = false;
+function phaseAt(date) { return TROCA_DE_TIPOS && date && date >= state.cutover ? "novo" : "atual"; }
 function categoriesOfPhase(ph) { return state.categories.filter(c => (c.phase || "atual") === ph); }
 function roomCatId(room, date) { return phaseAt(date) === "novo" ? room.categoryIdNovo : room.categoryId; }
 function roomCategoryAt(room, date) { return room ? getCategory(roomCatId(room, date)) : null; }
@@ -1157,7 +1169,7 @@ function renderMapaView() {
   html += `<div class="page-head">
     <div>
       <div class="page-title">Reservas</div>
-      <div class="page-subtitle">Acompanhe a operação da Villa Verde · ${PHASE_LABEL[phaseAt(dates[0])]} (${phaseRangeText(phaseAt(dates[0]))})</div>
+      <div class="page-subtitle">Acompanhe a operação da Villa Verde${TROCA_DE_TIPOS ? ` · ${PHASE_LABEL[phaseAt(dates[0])]} (${phaseRangeText(phaseAt(dates[0]))})` : ""}</div>
     </div>
     <button class="btn btn-primary" id="btnNovaReserva">${icon("plus", 14)} Nova reserva</button>
   </div>`;
@@ -1412,7 +1424,7 @@ function renderConfigView() {
   html += `<div class="config-grid">`;
 
   // Virada dos tipos de quarto
-  html += `<div class="section-block">
+  if (TROCA_DE_TIPOS) html += `<div class="section-block">
     <div class="section-block-title">Virada dos tipos de quarto</div>
     <div class="section-block-sub">Até a véspera desta data valem os tipos atuais; a partir dela, os tipos novos. Os quartos e as reservas continuam os mesmos.</div>
     <div class="controls-row" style="border-bottom:none;padding-bottom:0;">
@@ -1422,7 +1434,7 @@ function renderConfigView() {
 
   // Tipos (categorias) por período
   const catBlock = ph => {
-    let h = `<div class="section-block"><div class="section-block-title">${PHASE_LABEL[ph]}</div><div class="section-block-sub">Valem ${phaseRangeText(ph)}.</div><div class="panel-body">`;
+    let h = `<div class="section-block"><div class="section-block-title">${TROCA_DE_TIPOS ? PHASE_LABEL[ph] : "Tipos de quarto"}</div>${TROCA_DE_TIPOS ? `<div class="section-block-sub">Valem ${phaseRangeText(ph)}.</div>` : ""}<div class="panel-body">`;
     categoriesOfPhase(ph).forEach(c => {
       const n = state.rooms.filter(r => (ph === "novo" ? r.categoryIdNovo : r.categoryId) === c.id).length;
       h += `<div class="cfg-list-item">
@@ -1433,12 +1445,12 @@ function renderConfigView() {
     h += `</div><form class="inline-form" data-add-cat="${ph}"><input type="text" name="name" placeholder="Novo tipo (ex: Suíte)" required /><button class="btn btn-sm" type="submit">Adicionar</button></form></div>`;
     return h;
   };
-  html += `<div class="config-grid">` + catBlock("atual") + catBlock("novo") + `</div>`;
+  html += `<div class="config-grid">` + catBlock("atual") + (TROCA_DE_TIPOS ? catBlock("novo") : "") + `</div>`;
 
   // Quartos — tipo em cada período, preço e taxa de cama extra
   const catOptions = (ph, sel) => (ph === "novo" ? `<option value="">— definir —</option>` : "") +
     categoriesOfPhase(ph).map(c => `<option value="${c.id}" ${c.id === sel ? "selected" : ""}>${esc(c.name)}</option>`).join("");
-  html += `<div class="section-block"><div class="section-block-title">Quartos</div><div class="section-block-sub">Tipo atual, tipo a partir de ${fmtBRFull(state.cutover)}, diária e taxa de cama extra.</div><div class="panel-body cfg-rooms-grid">`;
+  html += `<div class="section-block"><div class="section-block-title">Quartos</div><div class="section-block-sub">${TROCA_DE_TIPOS ? `Tipo atual, tipo a partir de ${fmtBRFull(state.cutover)}` : "Tipo"}, diária e taxa de cama extra.</div><div class="panel-body cfg-rooms-grid">`;
   state.rooms.forEach(r => {
     html += `<div class="cfg-room-item">
       <div class="cfg-room-head">
@@ -1446,8 +1458,8 @@ function renderConfigView() {
         <button class="btn btn-icon" data-del-room="${r.id}" title="Remover">${icon("trash", 14)}</button>
       </div>
       <div class="cfg-room-prices">
-        <div class="field"><label>Tipo atual</label><select data-room-cat="${r.id}">${catOptions("atual", r.categoryId)}</select></div>
-        <div class="field"><label>Tipo a partir de ${fmtBR(state.cutover)}</label><select data-room-catnovo="${r.id}" class="${r.categoryIdNovo ? "" : "cfg-missing"}">${catOptions("novo", r.categoryIdNovo)}</select></div>
+        <div class="field"><label>${TROCA_DE_TIPOS ? "Tipo atual" : "Tipo"}</label><select data-room-cat="${r.id}">${catOptions("atual", r.categoryId)}</select></div>
+        ${TROCA_DE_TIPOS ? `<div class="field"><label>Tipo a partir de ${fmtBR(state.cutover)}</label><select data-room-catnovo="${r.id}" class="${r.categoryIdNovo ? "" : "cfg-missing"}">${catOptions("novo", r.categoryIdNovo)}</select></div>` : ""}
         <div class="field"><label>Diária (R$)</label><input type="number" min="0" step="0.01" value="${r.basePrice}" data-room-price="${r.id}"></div>
         <div class="field"><label>Cama extra (R$/noite)</label><input type="number" min="0" step="0.01" value="${r.extraBedFee}" data-room-bedfee="${r.id}"></div>
       </div>
@@ -1456,7 +1468,7 @@ function renderConfigView() {
   html += `</div><form class="inline-form" id="formAddRoom">
     <input type="text" name="name" placeholder="Nome do quarto (ex: Quarto 29)" required />
     <select name="categoryId" title="Tipo atual">${catOptions("atual", "")}</select>
-    <select name="categoryIdNovo" title="Tipo a partir de janeiro">${catOptions("novo", "")}</select>
+    ${TROCA_DE_TIPOS ? `<select name="categoryIdNovo" title="Tipo a partir de janeiro">${catOptions("novo", "")}</select>` : ""}
     <button class="btn btn-sm" type="submit">Adicionar quarto</button>
   </form></div>`;
 
@@ -1610,7 +1622,7 @@ function bindViewEvents() {
     e.preventDefault();
     const name = e.target.name.value.trim();
     const categoryId = e.target.categoryId.value;
-    const categoryIdNovo = e.target.categoryIdNovo.value;
+    const categoryIdNovo = e.target.categoryIdNovo ? e.target.categoryIdNovo.value : "";
     if (!name) return;
     if (!categoryId) { toast("Crie um tipo atual antes de adicionar quartos."); return; }
     state.rooms.push({ id: uid("room"), name, categoryId, categoryIdNovo, basePrice: 0, extraBedFee: 0 });
@@ -1988,7 +2000,7 @@ function openReservationForm(prefill, isBlock) {
     sel.innerHTML = `<option value="">Todos os quartos</option>` +
       categoriesOfPhase(ph).map(c => `<option value="${c.id}" ${c.id === keep ? "selected" : ""}>${esc(c.name)}</option>`).join("");
     const hint = document.getElementById("fPhaseHint");
-    if (hint) hint.textContent = `${PHASE_LABEL[ph]} (${phaseRangeText(ph)})`;
+    if (hint) hint.textContent = TROCA_DE_TIPOS ? `${PHASE_LABEL[ph]} (${phaseRangeText(ph)})` : "";
   }
   function refreshRoomOptions(autoFillPrice) {
     refreshCategoryOptions();
